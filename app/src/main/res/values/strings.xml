@@ -1,0 +1,88 @@
+<resources>
+    <string name="app_name">KothaHub</string>
+    <string name="app_tagline">Connect • Share • Talk</string>
+
+    <!-- Primary Facebook-style navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_friends">Friends</string>
+    <string name="nav_create_post">Create Post</string>
+    <string name="nav_notifications">Notifications</string>
+    <string name="nav_messages">Messages</string>
+    <string name="nav_profile">Profile</string>
+    <string name="nav_menu">Menu</string>
+
+    <!-- Secondary social shortcuts & actions -->
+    <string name="action_search">Search</string>
+    <string name="action_communities">Communities</string>
+    <string name="action_voice_rooms">Voice Rooms</string>
+    <string name="action_stories">Stories</string>
+    <string name="action_settings_privacy">Settings &amp; Privacy</string>
+    <string name="action_about_kothahub">About KothaHub</string>
+    <string name="action_terms">Terms &amp; Policies</string>
+    <string name="action_login">Log In</string>
+    <string name="action_register">Create Account</string>
+    <string name="action_logout">Log Out</string>
+    <string name="action_back">Back</string>
+    <string name="action_forward">Forward</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_scroll_top">Back to Top</string>
+
+    <!-- Offline & error recovery (strictly zero domain URLs) -->
+    <string name="action_try_again">Try Again</string>
+    <string name="action_network_settings">Network Settings</string>
+    <string name="action_clear_cache">Clear App Cache</string>
+    <string name="status_online">Connected</string>
+    <string name="status_offline">Offline</string>
+    <string name="offline_title">ইন্টারনেট নেই</string>
+    <string name="offline_subtitle">ইন্টারনেট সংযোগ চালু করে আবার চেষ্টা করুন।</string>
+    <string name="offline_banner_short">ইন্টারনেট নেই</string>
+    <string name="action_retry_short">চেষ্টা করুন</string>
+    <string name="error_timeout_title">Connection Timed Out</string>
+    <string name="error_timeout_subtitle">The network took too long to respond. Check your signal strength and try refreshing.</string>
+    <string name="error_server_title">Service Temporarily Busy</string>
+    <string name="error_server_subtitle">We are having trouble reaching your feed right now. Please try again in a moment.</string>
+    <string name="error_security_title">Secure Connection Required</string>
+    <string name="error_security_subtitle">We could not verify a private encrypted connection on this network. Please switch networks and try again.</string>
+
+    <!-- Notification Channels & Fallback Titles -->
+    <string name="notif_channel_social_name">Social Activity</string>
+    <string name="notif_channel_social_desc">Friend requests, likes, comments, shares, and group approvals</string>
+    <string name="notif_channel_messages_name">Messages</string>
+    <string name="notif_channel_messages_desc">New private chats and voice room invites</string>
+    <string name="notif_channel_marketing_name">Updates &amp; Announcements</string>
+    <string name="notif_channel_marketing_desc">Community highlights, promotions, and platform updates</string>
+    <string name="notif_title_friend_request">New Friend Request</string>
+    <string name="notif_title_friend_accepted">Friend Request Accepted</string>
+    <string name="notif_title_video_upload">New Video Uploaded</string>
+    <string name="notif_title_video_removed">Video Removed</string>
+    <string name="notif_title_admin_notice">Admin Notification</string>
+    <string name="notif_title_like_comment">New Reaction or Comment</string>
+    <string name="notif_title_share">Post Shared</string>
+    <string name="notif_title_group_approval">Group Approval</string>
+    <string name="notif_title_message">New Message</string>
+    <string name="notif_title_marketing">KothaHub Update</string>
+    <string name="notif_title_general">KothaHub Notification</string>
+    <string name="notif_new_activity_body">You have %1$d new notification(s).</string>
+
+    <!-- Menu sheet & preferences -->
+    <string name="menu_sheet_title">KothaHub Menu</string>
+    <string name="menu_section_shortcuts">Social Shortcuts</string>
+    <string name="menu_section_account">Account &amp; Info</string>
+    <string name="menu_section_app">App Preferences</string>
+    <string name="menu_connection_label">Network Status</string>
+    <string name="menu_text_size_label">Reading Text Size</string>
+    <string name="menu_theme_label">App Appearance</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="cache_cleared_message">Temporary cache cleared</string>
+    <string name="loading_feed_hint">Connecting to your feed…</string>
+    <string name="mic_permission_denied">Microphone access is required for live voice rooms.</string>
+    <string name="camera_permission_denied">Camera access is required to capture photos or video.</string>
+    <string name="feature_requires_signin">Sign in to your KothaHub account to continue.</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_offline_illustration">Disconnected cloud illustration</string>
+    <string name="cd_brand_logo">KothaHub logo</string>
+    <string name="cd_exit_fullscreen">Exit fullscreen video</string>
+</resources>

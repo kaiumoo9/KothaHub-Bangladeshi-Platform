@@ -1,0 +1,994 @@
+package com.example.ui.components
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
+import android.os.Message
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
+import com.example.notifications.KothaHubNotificationManager
+import com.example.notifications.KothaHubNotificationStateStore
+import com.example.notifications.KothaHubNotificationSyncJobService
+import com.example.permissions.ContactsHelper
+import com.example.ui.WebViewCommand
+import com.example.webview.KothaHubNotificationBridge
+import com.example.webview.KothaHubWebConfig
+import com.example.webview.KothaHubWebConfig.ConnectionErrorType
+import kotlinx.coroutines.flow.SharedFlow
+import java.io.File
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun KothaHubWebView(
+    isDisconnected: Boolean,
+    textZoomPercent: Int,
+    initialUrl: () -> String,
+    isCurrentlyOnline: () -> Boolean,
+    commands: SharedFlow<WebViewCommand>,
+    onPageStarted: (String?) -> Unit,
+    onFirstMeaningfulPaint: () -> Unit,
+    onProgressChanged: (Int, Boolean, Boolean) -> Unit,
+    onPageFinished: (String?, Boolean, Boolean) -> Unit,
+    onDomInspectionJson: (String?) -> Unit,
+    onNavigationHistoryChanged: (Boolean, Boolean) -> Unit,
+    onOfflineWhileBrowsing: () -> Unit,
+    onConnectionError: (ConnectionErrorType) -> Unit,
+    onUserNotice: (Int) -> Unit,
+    onShowFullscreenView: (View, WebChromeClient.CustomViewCallback) -> Unit,
+    onHideFullscreenView: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val currentIsOnline by rememberUpdatedState(isCurrentlyOnline)
+    val currentOnPageStarted by rememberUpdatedState(onPageStarted)
+    val currentOnFirstMeaningfulPaint by rememberUpdatedState(onFirstMeaningfulPaint)
+    val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
+    val currentOnPageFinished by rememberUpdatedState(onPageFinished)
+    val currentOnNavChanged by rememberUpdatedState(onNavigationHistoryChanged)
+    val currentOnOfflineWhileBrowsing by rememberUpdatedState(onOfflineWhileBrowsing)
+    val currentOnConnectionError by rememberUpdatedState(onConnectionError)
+    val currentOnUserNotice by rememberUpdatedState(onUserNotice)
+    val currentOnShowFullscreen by rememberUpdatedState(onShowFullscreenView)
+    val currentOnHideFullscreen by rememberUpdatedState(onHideFullscreenView)
+
+    var hasRenderedContent by remember { mutableStateOf(false) }
+    var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingMediaPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
+    var pendingCameraActionAfterPermission by remember { mutableStateOf(false) }
+
+    fun deliverFileUris(uris: Array<Uri>?) {
+        pendingFileCallback?.onReceiveValue(uris)
+        pendingFileCallback = null
+        pendingCaptureUri = null
+    }
+
+    fun createTempCaptureUri(): Uri? {
+        return runCatching {
+            val dir = File(context.cacheDir, "captures").apply { mkdirs() }
+            val file = File(dir, "kothahub_${System.currentTimeMillis()}.jpg")
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+        }.getOrNull()
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val uri = pendingCaptureUri
+        if (saved && uri != null) {
+            deliverFileUris(arrayOf(uri))
+        } else {
+            deliverFileUris(null)
+        }
+    }
+
+    val webPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val req = pendingMediaPermissionRequest
+        pendingMediaPermissionRequest = null
+        if (req != null) {
+            val allowedResources = mutableListOf<String>()
+            if (req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                if (micOk) allowedResources.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+            }
+            if (req.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+                val camOk = grants[Manifest.permission.CAMERA] == true ||
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                if (camOk) allowedResources.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+            }
+            if (allowedResources.isNotEmpty()) {
+                req.grant(allowedResources.toTypedArray())
+            } else {
+                req.deny()
+                currentOnUserNotice(R.string.mic_permission_denied)
+            }
+        }
+
+        if (pendingCameraActionAfterPermission) {
+            pendingCameraActionAfterPermission = false
+            val camOk = grants[Manifest.permission.CAMERA] == true ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            if (camOk) {
+                val uri = createTempCaptureUri()
+                if (uri != null) {
+                    pendingCaptureUri = uri
+                    takePictureLauncher.launch(uri)
+                } else {
+                    deliverFileUris(null)
+                }
+            } else {
+                deliverFileUris(null)
+                currentOnUserNotice(R.string.camera_permission_denied)
+            }
+        }
+    }
+
+    val singleVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        deliverFileUris(uri?.let { arrayOf(it) })
+    }
+
+    val multipleVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        deliverFileUris(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    val singleDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        deliverFileUris(uri?.let { arrayOf(it) })
+    }
+
+    val multipleDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        deliverFileUris(if (uris.isNotEmpty()) uris.toTypedArray() else null)
+    }
+
+    val webView = remember {
+        WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = true
+            isHorizontalScrollBarEnabled = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                loadsImagesAutomatically = true
+                mediaPlaybackRequiresUserGesture = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(true)
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                allowFileAccess = false
+                allowContentAccess = true
+                @Suppress("DEPRECATION")
+                saveFormData = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
+
+            val targetWebView = this
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(targetWebView, true)
+            }
+
+            val notificationBridge = KothaHubNotificationBridge(
+                notificationManager = KothaHubNotificationManager(context),
+                contactsHelper = ContactsHelper(context),
+                stateStore = KothaHubNotificationStateStore(context)
+            )
+            addJavascriptInterface(notificationBridge, "KothaHubAndroid")
+
+            webViewClient = object : WebViewClient() {
+                private fun maskAndHideError(view: WebView?, reason: ConnectionErrorType) {
+                    if (hasRenderedContent) {
+                        view?.visibility = View.VISIBLE
+                        currentOnOfflineWhileBrowsing()
+                        return
+                    }
+                    view?.stopLoading()
+                    view?.visibility = View.INVISIBLE
+                    view?.loadUrl(KothaHubWebConfig.BLANK_PAGE)
+                    currentOnConnectionError(reason)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val targetUrl = request?.url?.toString() ?: return false
+                    if (targetUrl == KothaHubWebConfig.BLANK_PAGE) return false
+
+                    if (KothaHubWebConfig.isInternalUrl(targetUrl)) {
+                        if (!currentIsOnline()) {
+                            if (hasRenderedContent) {
+                                currentOnOfflineWhileBrowsing()
+                                return true
+                            }
+                            view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                            return false
+                        }
+                        view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
+                        return false
+                    }
+
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    view?.settings?.cacheMode = if (currentIsOnline()) {
+                        WebSettings.LOAD_DEFAULT
+                    } else {
+                        WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    }
+                    currentOnPageStarted(url)
+                }
+
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    view?.evaluateJavascript(
+                        "(function(){return !!(document.body && (document.body.children.length > 1 || (document.body.innerText && document.body.innerText.trim().length > 0)));})();"
+                    ) { hasContent ->
+                        if (hasContent == "true") {
+                            hasRenderedContent = true
+                            currentOnFirstMeaningfulPaint()
+                        }
+                    }
+                    view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
+                    view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
+                    view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
+                    view?.evaluateJavascript(
+                        "(function(){return !!(document.body && document.body.innerText && document.body.innerText.trim().length > 0);})();"
+                    ) { hasContent ->
+                        if (hasContent == "true") {
+                            hasRenderedContent = true
+                        }
+                    }
+                    currentOnPageFinished(
+                        url,
+                        view?.canGoBack() == true,
+                        view?.canGoForward() == true
+                    )
+                }
+
+                override fun doUpdateVisitedHistory(
+                    view: WebView?,
+                    url: String?,
+                    isReload: Boolean
+                ) {
+                    if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    currentOnNavChanged(
+                        view?.canGoBack() == true,
+                        view?.canGoForward() == true
+                    )
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        val code = error?.errorCode ?: ERROR_UNKNOWN
+                        val online = currentIsOnline()
+                        if (KothaHubWebConfig.shouldTreatAsConnectionFailure(
+                                errorCode = code,
+                                description = error?.description,
+                                isDeviceOnline = online
+                            )
+                        ) {
+                            val reason = KothaHubWebConfig.mapErrorCode(
+                                errorCode = code,
+                                isDeviceOnline = online
+                            )
+                            maskAndHideError(view, reason)
+                        }
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    if (request?.isForMainFrame == true &&
+                        errorResponse != null &&
+                        errorResponse.statusCode >= 502
+                    ) {
+                        maskAndHideError(view, ConnectionErrorType.SERVER_BUSY)
+                    }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    handler?.cancel()
+                    maskAndHideError(view, ConnectionErrorType.SECURITY_ERROR)
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun getDefaultVideoPoster(): Bitmap {
+                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also { bmp ->
+                        Canvas(bmp).drawColor(android.graphics.Color.TRANSPARENT)
+                    }
+                }
+
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    if (view?.url == KothaHubWebConfig.BLANK_PAGE) return
+                    if (newProgress >= 40) {
+                        hasRenderedContent = true
+                    }
+                    currentOnProgressChanged(
+                        newProgress,
+                        view?.canGoBack() == true,
+                        view?.canGoForward() == true
+                    )
+                }
+
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    val originUrl = request.origin?.toString()
+                    if (!KothaHubWebConfig.isInternalUrl(originUrl)) {
+                        request.deny()
+                        return
+                    }
+
+                    val neededAndroidPermissions = mutableListOf<String>()
+                    val immediatelyGranted = mutableListOf<String>()
+
+                    if (request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                        val micGranted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (micGranted) {
+                            immediatelyGranted.add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                        } else {
+                            neededAndroidPermissions.add(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+
+                    if (request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+                        val camGranted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (camGranted) {
+                            immediatelyGranted.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                        } else {
+                            neededAndroidPermissions.add(Manifest.permission.CAMERA)
+                        }
+                    }
+
+                    if (neededAndroidPermissions.isEmpty()) {
+                        if (immediatelyGranted.isNotEmpty()) {
+                            request.grant(immediatelyGranted.toTypedArray())
+                        } else {
+                            request.deny()
+                        }
+                    } else {
+                        pendingMediaPermissionRequest?.deny()
+                        pendingMediaPermissionRequest = request
+                        webPermissionLauncher.launch(neededAndroidPermissions.toTypedArray())
+                    }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = filePathCallback
+
+                    val acceptTypes = fileChooserParams?.acceptTypes
+                        ?.map { it.trim().lowercase() }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
+
+                    val wantsImages = acceptTypes.any { it.startsWith("image/") }
+                    val wantsVideos = acceptTypes.any { it.startsWith("video/") }
+                    val captureEnabled = fileChooserParams?.isCaptureEnabled == true
+
+                    if (captureEnabled && (wantsImages || acceptTypes.isEmpty()) && !wantsVideos) {
+                        val camGranted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (camGranted) {
+                            val uri = createTempCaptureUri()
+                            if (uri != null) {
+                                pendingCaptureUri = uri
+                                takePictureLauncher.launch(uri)
+                                return true
+                            }
+                        } else {
+                            pendingCameraActionAfterPermission = true
+                            webPermissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                            return true
+                        }
+                    }
+
+                    val allowMultiple =
+                        fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    val onlyMedia = acceptTypes.isEmpty() ||
+                        acceptTypes.all { it.startsWith("image/") || it.startsWith("video/") }
+
+                    return try {
+                        if (onlyMedia) {
+                            val visualType = when {
+                                wantsImages && !wantsVideos ->
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                                wantsVideos && !wantsImages ->
+                                    ActivityResultContracts.PickVisualMedia.VideoOnly
+                                else ->
+                                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                            }
+                            val request = PickVisualMediaRequest(visualType)
+                            if (allowMultiple) {
+                                multipleVisualMediaLauncher.launch(request)
+                            } else {
+                                singleVisualMediaLauncher.launch(request)
+                            }
+                        } else {
+                            val mimeArray = acceptTypes.toTypedArray()
+                            if (allowMultiple) {
+                                multipleDocLauncher.launch(mimeArray)
+                            } else {
+                                singleDocLauncher.launch(mimeArray)
+                            }
+                        }
+                        true
+                    } catch (_: Exception) {
+                        deliverFileUris(null)
+                        false
+                    }
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val popupWebView = WebView(context)
+                    popupWebView.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            popup: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val targetUrl = request?.url?.toString() ?: return true
+                            if (KothaHubWebConfig.isInternalUrl(targetUrl)) {
+                                if (currentIsOnline()) {
+                                    view?.loadUrl(targetUrl)
+                                } else if (hasRenderedContent) {
+                                    currentOnOfflineWhileBrowsing()
+                                } else {
+                                    currentOnConnectionError(ConnectionErrorType.NO_INTERNET)
+                                }
+                            } else {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    )
+                                }
+                            }
+                            popup?.destroy()
+                            return true
+                        }
+                    }
+                    transport.webView = popupWebView
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    val safeMessage = KothaHubNotificationManager.sanitizeText(message)
+                        .ifBlank { context.getString(R.string.app_name) }
+                    val shown = runCatching {
+                        AlertDialog.Builder(context)
+                            .setTitle(R.string.app_name)
+                            .setMessage(safeMessage)
+                            .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                            .setOnCancelListener { result?.cancel() }
+                            .show()
+                    }.isSuccess
+                    if (!shown) result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    val safeMessage = KothaHubNotificationManager.sanitizeText(message)
+                        .ifBlank { context.getString(R.string.app_name) }
+                    val shown = runCatching {
+                        AlertDialog.Builder(context)
+                            .setTitle(R.string.app_name)
+                            .setMessage(safeMessage)
+                            .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                            .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                            .setOnCancelListener { result?.cancel() }
+                            .show()
+                    }.isSuccess
+                    if (!shown) result?.cancel()
+                    return true
+                }
+
+                override fun onJsBeforeUnload(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    val safeMessage = KothaHubNotificationManager.sanitizeText(message)
+                        .ifBlank { context.getString(R.string.app_name) }
+                    val shown = runCatching {
+                        AlertDialog.Builder(context)
+                            .setTitle(R.string.app_name)
+                            .setMessage(safeMessage)
+                            .setPositiveButton(android.R.string.ok) { _, _ -> result?.confirm() }
+                            .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                            .setOnCancelListener { result?.cancel() }
+                            .show()
+                    }.isSuccess
+                    if (!shown) result?.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: JsPromptResult?
+                ): Boolean {
+                    val safeMessage = KothaHubNotificationManager.sanitizeText(message)
+                        .ifBlank { context.getString(R.string.app_name) }
+                    val input = EditText(context).apply {
+                        setText(KothaHubNotificationManager.sanitizeText(defaultValue))
+                    }
+                    val shown = runCatching {
+                        AlertDialog.Builder(context)
+                            .setTitle(R.string.app_name)
+                            .setMessage(safeMessage)
+                            .setView(input)
+                            .setPositiveButton(android.R.string.ok) { _, _ ->
+                                result?.confirm(input.text?.toString().orEmpty())
+                            }
+                            .setNegativeButton(android.R.string.cancel) { _, _ -> result?.cancel() }
+                            .setOnCancelListener { result?.cancel() }
+                            .show()
+                    }.isSuccess
+                    if (!shown) result?.cancel()
+                    return true
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    callback?.invoke(origin, false, false)
+                }
+
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view != null && callback != null) {
+                        currentOnShowFullscreen(view, callback)
+                    }
+                }
+
+                override fun onHideCustomView() {
+                    currentOnHideFullscreen()
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(webView) {
+        webView.settings.cacheMode = if (currentIsOnline()) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
+        webView.loadUrl(initialUrl())
+    }
+
+    LaunchedEffect(webView, commands) {
+        commands.collect { command ->
+            when (command) {
+                is WebViewCommand.LoadUrl -> {
+                    val online = currentIsOnline()
+                    webView.settings.cacheMode = if (online) {
+                        WebSettings.LOAD_DEFAULT
+                    } else {
+                        WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    }
+                    if (online || !hasRenderedContent) {
+                        webView.visibility = View.VISIBLE
+                        webView.loadUrl(KothaHubWebConfig.sanitizeToSafeLoadUrl(command.url))
+                    } else {
+                        currentOnOfflineWhileBrowsing()
+                    }
+                }
+                WebViewCommand.Reload -> {
+                    val online = currentIsOnline()
+                    webView.settings.cacheMode = if (online) {
+                        WebSettings.LOAD_DEFAULT
+                    } else {
+                        WebSettings.LOAD_CACHE_ELSE_NETWORK
+                    }
+                    if (online || !hasRenderedContent) {
+                        webView.visibility = View.VISIBLE
+                        val currentUrl = webView.url
+                        if (currentUrl.isNullOrBlank() || currentUrl == KothaHubWebConfig.BLANK_PAGE) {
+                            webView.loadUrl(KothaHubWebConfig.ENTRY_ENDPOINT)
+                        } else {
+                            webView.reload()
+                        }
+                    } else {
+                        currentOnOfflineWhileBrowsing()
+                    }
+                }
+                WebViewCommand.GoBack -> {
+                    if (webView.canGoBack()) {
+                        webView.goBack()
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, webView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> webView.onResume()
+                Lifecycle.Event.ON_PAUSE -> {
+                    webView.onPause()
+                    CookieManager.getInstance().flush()
+                    KothaHubNotificationSyncJobService.scheduleImmediateCheck(context)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            pendingFileCallback?.onReceiveValue(null)
+            pendingFileCallback = null
+            pendingMediaPermissionRequest?.deny()
+            pendingMediaPermissionRequest = null
+            webView.stopLoading()
+            webView.destroy()
+        }
+    }
+
+    AndroidView(
+        factory = { webView },
+        update = { view ->
+            if (view.settings.textZoom != textZoomPercent) {
+                view.settings.textZoom = textZoomPercent
+            }
+            view.visibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
+        },
+        modifier = modifier.testTag("kothahub_webview")
+    )
+}
+
+private val VIDEO_POSTER_POLISH_SCRIPT = """
+    (function() {
+        try {
+            if (!document.getElementById('__kh_video_style')) {
+                var style = document.createElement('style');
+                style.id = '__kh_video_style';
+                style.textContent =
+                    'video.kh-frame-ready { background-color: transparent !important; opacity: 1 !important; }';
+                (document.head || document.documentElement).appendChild(style);
+            }
+
+            function promoteLazySources(v) {
+                try {
+                    if (v.hasAttribute('poster') && !v.getAttribute('poster')) {
+                        v.removeAttribute('poster');
+                    }
+                    if (!v.getAttribute('src') && v.dataset && v.dataset.src) {
+                        v.setAttribute('src', v.dataset.src);
+                    }
+                    var sources = v.querySelectorAll ? v.querySelectorAll('source') : [];
+                    for (var s = 0; s < sources.length; s++) {
+                        if (!sources[s].getAttribute('src') && sources[s].dataset && sources[s].dataset.src) {
+                            sources[s].setAttribute('src', sources[s].dataset.src);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            function promoteLazyReelImages() {
+                try {
+                    var imgs = document.querySelectorAll('[class*="reel" i] img, [class*="video" i] img');
+                    for (var i = 0; i < imgs.length; i++) {
+                        var img = imgs[i];
+                        if (img.loading === 'lazy') img.loading = 'eager';
+                        if (!img.getAttribute('src') && img.dataset && img.dataset.src) {
+                            img.setAttribute('src', img.dataset.src);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            var isDedicatedPlayer = /\/(reel|reels|watch|live)/i.test(window.location.pathname || '');
+            var activePrimes = 0;
+            var MAX_CONCURRENT_PRIMES = 2;
+            var primeQueue = window.__khPrimeQueue || [];
+            window.__khPrimeQueue = primeQueue;
+
+            function pumpPrimeQueue() {
+                while (activePrimes < MAX_CONCURRENT_PRIMES && primeQueue.length > 0) {
+                    var vid = primeQueue.shift();
+                    if (!vid || !document.contains(vid)) continue;
+                    decodeFirstFrame(vid);
+                }
+            }
+
+            function enqueueFrameDecode(v) {
+                if (!v || v.dataset.__khFrameQueued || v.dataset.__khUserInteracted) return;
+                if (v.getAttribute('poster') || v.autoplay || v.hasAttribute('autoplay') || isDedicatedPlayer) return;
+                v.dataset.__khFrameQueued = '1';
+                primeQueue.push(v);
+                pumpPrimeQueue();
+            }
+
+            function decodeFirstFrame(v) {
+                if (!v || !v.paused || v.dataset.__khUserInteracted) {
+                    pumpPrimeQueue();
+                    return;
+                }
+                activePrimes++;
+                var prevMuted = v.muted;
+                var prevDefaultMuted = v.defaultMuted;
+                var settled = false;
+                var frameScheduled = false;
+
+                function finish() {
+                    if (settled) return;
+                    settled = true;
+                    v.removeEventListener('playing', onPlaying);
+                    v.removeEventListener('timeupdate', onPlaying);
+                    if (!v.dataset.__khUserInteracted) {
+                        try { v.pause(); } catch (e) {}
+                        try {
+                            if (v.currentTime > 0.2) v.currentTime = 0.001;
+                        } catch (e) {}
+                    }
+                    v.muted = prevMuted;
+                    v.defaultMuted = prevDefaultMuted;
+                    v.classList.add('kh-frame-ready');
+                    activePrimes = Math.max(0, activePrimes - 1);
+                    pumpPrimeQueue();
+                }
+
+                function onPlaying() {
+                    if (frameScheduled || settled) return;
+                    frameScheduled = true;
+                    if (typeof v.requestVideoFrameCallback === 'function') {
+                        v.requestVideoFrameCallback(function() { finish(); });
+                    } else {
+                        setTimeout(finish, 40);
+                    }
+                }
+
+                try {
+                    v.muted = true;
+                    v.defaultMuted = true;
+                    v.playsInline = true;
+                    v.preload = 'auto';
+                    v.addEventListener('playing', onPlaying);
+                    v.addEventListener('timeupdate', onPlaying);
+                    setTimeout(finish, 1200);
+                    var playPromise = v.play();
+                    if (playPromise && typeof playPromise.catch === 'function') {
+                        playPromise.catch(function() {
+                            finish();
+                        });
+                    }
+                } catch (e) {
+                    finish();
+                }
+            }
+
+            var videoIntersectionObserver = window.__khVideoIo || (
+                typeof IntersectionObserver === 'function'
+                    ? new IntersectionObserver(function(entries) {
+                        for (var i = 0; i < entries.length; i++) {
+                            if (entries[i].isIntersecting) {
+                                var vid = entries[i].target;
+                                promoteLazySources(vid);
+                                if (vid.preload !== 'auto') {
+                                    vid.preload = 'auto';
+                                    vid.setAttribute('preload', 'auto');
+                                    if (vid.readyState === 0) {
+                                        try { vid.load(); } catch (e) {}
+                                    }
+                                }
+                                enqueueFrameDecode(vid);
+                            }
+                        }
+                    }, { rootMargin: '600px' })
+                    : null
+            );
+            window.__khVideoIo = videoIntersectionObserver;
+
+            function primeVideos() {
+                promoteLazyReelImages();
+                var vids = document.querySelectorAll('video');
+                for (var i = 0; i < vids.length; i++) {
+                    var v = vids[i];
+                    promoteLazySources(v);
+                    if (!v.dataset.__khPrimed) {
+                        v.dataset.__khPrimed = '1';
+                        v.playsInline = true;
+                        v.setAttribute('playsinline', '');
+                        v.setAttribute('webkit-playsinline', '');
+                        if (i < 10) {
+                            v.preload = 'auto';
+                            v.setAttribute('preload', 'auto');
+                        } else if (!v.getAttribute('preload')) {
+                            v.setAttribute('preload', 'metadata');
+                        }
+                        v.addEventListener('loadeddata', function() { this.classList.add('kh-frame-ready'); });
+                        v.addEventListener('canplay', function() { this.classList.add('kh-frame-ready'); });
+                        if (i < 8) {
+                            enqueueFrameDecode(v);
+                        }
+                        if (videoIntersectionObserver) {
+                            videoIntersectionObserver.observe(v);
+                        }
+                    }
+                }
+            }
+
+            primeVideos();
+
+            if (!window.__khTouchPreloadHooked) {
+                window.__khTouchPreloadHooked = true;
+                var prefetchedHrefs = Object.create(null);
+                document.addEventListener('touchstart', function(ev) {
+                    try {
+                        var target = ev.target;
+                        if (!target || !target.closest) return;
+                        var card = target.closest('a, [onclick], [class*="reel" i], [class*="video" i], [data-href]');
+                        if (!card) return;
+                        var childVids = card.querySelectorAll ? card.querySelectorAll('video') : [];
+                        for (var i = 0; i < childVids.length; i++) {
+                            var cv = childVids[i];
+                            cv.dataset.__khUserInteracted = '1';
+                            promoteLazySources(cv);
+                            cv.preload = 'auto';
+                            cv.setAttribute('preload', 'auto');
+                            if (cv.readyState === 0) {
+                                try { cv.load(); } catch (e) {}
+                            }
+                        }
+                        var link = card.tagName === 'A' ? card : card.closest('a');
+                        var href = link && link.href;
+                        if (href && href.indexOf(window.location.origin) === 0 && !prefetchedHrefs[href] && document.head) {
+                            prefetchedHrefs[href] = true;
+                            var pf = document.createElement('link');
+                            pf.rel = 'prefetch';
+                            pf.href = href;
+                            document.head.appendChild(pf);
+                        }
+                    } catch (e) {}
+                }, { passive: true, capture: true });
+            }
+
+            if (!window.__khVideoObserver && document.body) {
+                window.__khVideoObserver = new MutationObserver(function() {
+                    primeVideos();
+                });
+                window.__khVideoObserver.observe(document.body, { childList: true, subtree: true });
+            }
+        } catch (e) {}
+    })();
+""".trimIndent()

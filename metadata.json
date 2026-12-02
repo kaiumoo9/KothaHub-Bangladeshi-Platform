@@ -1,0 +1,6 @@
+{
+  "name": "KothaHub",
+  "description": "Connect • Share • Talk — Native Facebook-style social networking app connected directly to KothaHub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
