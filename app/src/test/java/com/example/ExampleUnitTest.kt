@@ -3,6 +3,8 @@ package com.example
 import android.webkit.WebViewClient
 import com.example.notifications.KothaHubNotificationManager
 import com.example.notifications.KothaHubNotificationManager.NotificationCategory
+import com.example.ui.components.buildMobileChromeUserAgent
+import com.example.webview.KothaHubVideoThumbHelper
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
 import com.example.webview.KothaHubWebConfig.SocialSection
@@ -18,10 +20,25 @@ class ExampleUnitTest {
         assertTrue(KothaHubWebConfig.isInternalUrl("https://kothahub.com/"))
         assertTrue(KothaHubWebConfig.isInternalUrl("https://www.kothahub.com/feed"))
         assertTrue(KothaHubWebConfig.isInternalUrl("https://m.kothahub.com/profile"))
+        assertTrue(
+            KothaHubWebConfig.isInternalUrl(
+                "https://kothahub.com${KothaHubVideoThumbHelper.VIRTUAL_THUMB_PATH}?src=https%3A%2F%2Fkothahub.com%2Freels%2F1.mp4"
+            )
+        )
         assertFalse(KothaHubWebConfig.isInternalUrl("https://example.com/kothahub.com"))
         assertFalse(KothaHubWebConfig.isInternalUrl("https://fakekothahub.com/"))
         assertFalse(KothaHubWebConfig.isInternalUrl("tel:+8801700000000"))
         assertFalse(KothaHubWebConfig.isInternalUrl(null))
+    }
+
+    @Test
+    fun mobileChromeUserAgent_stripsWebViewMarkers() {
+        val rawUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 7 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/128.0.0.0 Mobile Safari/537.36"
+        val cleanUa = buildMobileChromeUserAgent(rawUa)
+        assertFalse(cleanUa.contains("; wv"))
+        assertFalse(cleanUa.contains("Version/4.0"))
+        assertTrue(cleanUa.contains("Chrome/128.0.0.0 Mobile Safari/537.36"))
     }
 
     @Test

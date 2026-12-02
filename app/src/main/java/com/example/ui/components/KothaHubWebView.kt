@@ -55,6 +55,7 @@ import com.example.notifications.KothaHubNotificationSyncJobService
 import com.example.permissions.ContactsHelper
 import com.example.ui.WebViewCommand
 import com.example.webview.KothaHubNotificationBridge
+import com.example.webview.KothaHubVideoThumbHelper
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
 import kotlinx.coroutines.flow.SharedFlow
@@ -208,6 +209,13 @@ fun KothaHubWebView(
         deliverFileUris(if (uris.isNotEmpty()) uris.toTypedArray() else null)
     }
 
+    val mobileUserAgent = remember {
+        buildMobileChromeUserAgent(WebSettings.getDefaultUserAgent(context))
+    }
+    val videoThumbHelper = remember {
+        KothaHubVideoThumbHelper(context, mobileUserAgent)
+    }
+
     val webView = remember {
         WebView(context).apply {
             layoutParams = ViewGroup.LayoutParams(
@@ -238,8 +246,9 @@ fun KothaHubWebView(
                 allowContentAccess = true
                 @Suppress("DEPRECATION")
                 saveFormData = false
+                userAgentString = mobileUserAgent
                 cacheMode = WebSettings.LOAD_DEFAULT
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             }
 
             val targetWebView = this
@@ -266,6 +275,23 @@ fun KothaHubWebView(
                     view?.visibility = View.INVISIBLE
                     view?.loadUrl(KothaHubWebConfig.BLANK_PAGE)
                     currentOnConnectionError(reason)
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    val method = request.method?.uppercase()
+                    if (method != null && method != "GET") return null
+                    if (KothaHubWebConfig.isInternalUrl(uri.toString()) &&
+                        uri.path == KothaHubVideoThumbHelper.VIRTUAL_THUMB_PATH
+                    ) {
+                        return videoThumbHelper.interceptThumbnailRequest(
+                            uri.getQueryParameter("src")
+                        )
+                    }
+                    return null
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -779,6 +805,15 @@ fun KothaHubWebView(
     )
 }
 
+internal fun buildMobileChromeUserAgent(defaultUa: String): String {
+    return defaultUa
+        .replace(Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\bVersion/\\S+\\s*", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\(\\s*;"), "(")
+        .replace(Regex("\\s{2,}"), " ")
+        .trim()
+}
+
 private val VIDEO_POSTER_POLISH_SCRIPT = """
     (function() {
         try {
@@ -791,19 +826,38 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 var style = document.createElement('style');
                 style.id = '__kh_video_style';
                 style.textContent =
-                    'video.kh-frame-ready { background-color: transparent !important; opacity: 1 !important; }';
+                    'video.kh-frame-ready, video[poster] { background-color: transparent !important; }' +
+                    'video.kh-frame-ready { opacity: 1 !important; visibility: visible !important; }';
                 (document.head || document.documentElement).appendChild(style);
             }
 
             var THUMB_PREFIX = '__kh_thumb_';
-            var MAX_CACHED_THUMBS = 20;
+            var MAX_CACHED_THUMBS = 24;
+
+            function resolveAbsUrl(raw) {
+                if (!raw) return '';
+                try {
+                    return new URL(raw, window.location.href).toString();
+                } catch (e) {
+                    return '';
+                }
+            }
+
+            function getVideoSrc(v) {
+                if (!v) return '';
+                var raw = v.currentSrc || v.getAttribute('src') ||
+                    (v.dataset && (v.dataset.src || v.dataset.videoSrc || v.dataset.url)) || '';
+                if (!raw && v.querySelector) {
+                    var s = v.querySelector('source[src], source[data-src]');
+                    if (s) {
+                        raw = s.getAttribute('src') || (s.dataset && s.dataset.src) || '';
+                    }
+                }
+                return resolveAbsUrl(raw);
+            }
 
             function getVideoKey(v) {
-                var src = (v && (v.currentSrc || v.getAttribute('src'))) || '';
-                if (!src && v && v.querySelector) {
-                    var s = v.querySelector('source[src]');
-                    if (s) src = s.getAttribute('src') || '';
-                }
+                var src = getVideoSrc(v);
                 return src ? (THUMB_PREFIX + src) : '';
             }
 
@@ -834,7 +888,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
             function captureVideoPoster(v) {
                 try {
                     if (!v || v.dataset.__khUserInteracted || !v.videoWidth || !v.videoHeight) return false;
-                    var w = Math.min(240, v.videoWidth);
+                    var w = Math.min(280, v.videoWidth);
                     var h = Math.max(1, Math.round(v.videoHeight * (w / v.videoWidth)));
                     var canvas = document.createElement('canvas');
                     canvas.width = w;
@@ -842,7 +896,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                     var ctx = canvas.getContext('2d');
                     if (!ctx) return false;
                     ctx.drawImage(v, 0, 0, w, h);
-                    var dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+                    var dataUrl = canvas.toDataURL('image/jpeg', 0.78);
                     if (dataUrl && dataUrl.indexOf('data:image/') === 0) {
                         if (!v.getAttribute('poster') && v.paused && !v.dataset.__khUserInteracted) {
                             v.setAttribute('poster', dataUrl);
@@ -854,16 +908,59 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 return false;
             }
 
+            function attachVirtualPoster(v) {
+                if (!v || v.dataset.__khUserInteracted) return;
+                var currentPoster = v.getAttribute('poster');
+                if (currentPoster) return;
+
+                var cached = readCachedThumb(getVideoKey(v));
+                if (cached) {
+                    v.setAttribute('poster', cached);
+                    v.classList.add('kh-frame-ready');
+                    return;
+                }
+
+                var absSrc = getVideoSrc(v);
+                if (!absSrc || (absSrc.indexOf('https://') !== 0 && absSrc.indexOf('http://') !== 0)) {
+                    return;
+                }
+                if (v.dataset.__khVirtualFailed === absSrc) return;
+
+                var thumbUrl = window.location.origin + '/__kh_vthumb?src=' + encodeURIComponent(absSrc);
+                v.setAttribute('poster', thumbUrl);
+                v.dataset.__khVirtualPosterSrc = absSrc;
+
+                if (v.dataset.__khPosterProbed !== thumbUrl) {
+                    v.dataset.__khPosterProbed = thumbUrl;
+                    var probe = new Image();
+                    probe.onload = function() {
+                        v.classList.add('kh-frame-ready');
+                    };
+                    probe.onerror = function() {
+                        v.dataset.__khVirtualFailed = absSrc;
+                        try {
+                            if (v.getAttribute('poster') === thumbUrl) {
+                                v.removeAttribute('poster');
+                            }
+                        } catch (e) {}
+                        enqueueFrameDecode(v);
+                    };
+                    probe.src = thumbUrl;
+                }
+            }
+
             function promoteLazySources(v) {
                 try {
                     if (v.hasAttribute('poster') && !v.getAttribute('poster')) {
                         v.removeAttribute('poster');
                     }
-                    if (!v.getAttribute('poster') && v.dataset && v.dataset.poster) {
-                        v.setAttribute('poster', v.dataset.poster);
+                    if (!v.getAttribute('poster') && v.dataset) {
+                        var dsPoster = v.dataset.poster || v.dataset.thumb || v.dataset.thumbnail;
+                        if (dsPoster) v.setAttribute('poster', dsPoster);
                     }
-                    if (!v.getAttribute('src') && v.dataset && v.dataset.src) {
-                        v.setAttribute('src', v.dataset.src);
+                    if (!v.getAttribute('src') && v.dataset) {
+                        var dsSrc = v.dataset.src || v.dataset.videoSrc || v.dataset.url;
+                        if (dsSrc) v.setAttribute('src', dsSrc);
                     }
                     var sources = v.querySelectorAll ? v.querySelectorAll('source') : [];
                     for (var s = 0; s < sources.length; s++) {
@@ -871,31 +968,26 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                             sources[s].setAttribute('src', sources[s].dataset.src);
                         }
                     }
-                    if (!v.getAttribute('poster')) {
-                        var cached = readCachedThumb(getVideoKey(v));
-                        if (cached) {
-                            v.setAttribute('poster', cached);
-                            v.classList.add('kh-frame-ready');
-                        }
-                    }
+                    attachVirtualPoster(v);
                 } catch (e) {}
             }
 
             function promoteLazyThumbImages() {
                 try {
                     var imgs = document.querySelectorAll(
-                        'img[loading="lazy"], img[data-src], img[data-original], img[data-lazy], [class*="reel" i] img, [class*="video" i] img, [class*="watch" i] img'
+                        'img[loading="lazy"], img[data-src], img[data-original], img[data-lazy], [class*="reel" i] img, [class*="video" i] img, [class*="watch" i] img, [class*="story" i] img'
                     );
                     for (var i = 0; i < imgs.length; i++) {
                         var img = imgs[i];
                         if (img.loading === 'lazy') img.loading = 'eager';
+                        try { img.decoding = 'async'; } catch (e) {}
                         if (i < 24) {
                             try {
                                 img.fetchPriority = 'high';
                                 img.setAttribute('fetchpriority', 'high');
                             } catch (e) {}
                         }
-                        var lazySrc = img.dataset && (img.dataset.src || img.dataset.original || img.dataset.lazy);
+                        var lazySrc = img.dataset && (img.dataset.src || img.dataset.original || img.dataset.lazy || img.dataset.thumb || img.dataset.url);
                         if (lazySrc && !img.getAttribute('src')) {
                             img.setAttribute('src', lazySrc);
                         }
@@ -904,7 +996,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
             }
 
             var activePrimes = 0;
-            var MAX_CONCURRENT_PRIMES = 6;
+            var MAX_CONCURRENT_PRIMES = 3;
             var primeQueue = [];
 
             function pumpPrimeQueue() {
@@ -924,7 +1016,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
             }
 
             function decodeFirstFrame(v) {
-                if (!v || !v.paused || v.dataset.__khUserInteracted) {
+                if (!v || !v.paused || v.dataset.__khUserInteracted || v.getAttribute('poster')) {
                     pumpPrimeQueue();
                     return;
                 }
@@ -960,7 +1052,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                     if (typeof v.requestVideoFrameCallback === 'function') {
                         v.requestVideoFrameCallback(function() { finish(); });
                     } else {
-                        setTimeout(finish, 30);
+                        setTimeout(finish, 40);
                     }
                 }
 
@@ -972,7 +1064,7 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                     v.addEventListener('playing', onPlaying);
                     v.addEventListener('timeupdate', onPlaying);
                     v.addEventListener('loadeddata', onPlaying);
-                    setTimeout(finish, 900);
+                    setTimeout(finish, 3500);
                     var playPromise = v.play();
                     if (playPromise && typeof playPromise.then === 'function') {
                         playPromise.then(function() {
@@ -996,14 +1088,13 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                         if (entries[i].isIntersecting) {
                             var vid = entries[i].target;
                             promoteLazySources(vid);
-                            if (vid.preload !== 'auto') {
-                                vid.preload = 'auto';
-                                vid.setAttribute('preload', 'auto');
-                                if (vid.readyState === 0) {
-                                    try { vid.load(); } catch (e) {}
+                            if (!vid.getAttribute('poster')) {
+                                if (vid.preload !== 'auto') {
+                                    vid.preload = 'auto';
+                                    vid.setAttribute('preload', 'auto');
                                 }
+                                enqueueFrameDecode(vid);
                             }
-                            enqueueFrameDecode(vid);
                         }
                     }
                 }, { rootMargin: '800px' })
@@ -1020,18 +1111,12 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                         v.playsInline = true;
                         v.setAttribute('playsinline', '');
                         v.setAttribute('webkit-playsinline', '');
-                        if (i < 12) {
-                            v.preload = 'auto';
-                            v.setAttribute('preload', 'auto');
-                            if (v.readyState === 0 && v.networkState === 0) {
-                                try { v.load(); } catch (e) {}
-                            }
-                        } else if (!v.getAttribute('preload')) {
-                            v.setAttribute('preload', 'metadata');
+                        if (!v.getAttribute('preload')) {
+                            v.setAttribute('preload', i < 6 ? 'metadata' : 'none');
                         }
                         v.addEventListener('loadeddata', function() { this.classList.add('kh-frame-ready'); });
                         v.addEventListener('canplay', function() { this.classList.add('kh-frame-ready'); });
-                        if (i < 12) {
+                        if (i < 8 && !v.getAttribute('poster')) {
                             enqueueFrameDecode(v);
                         }
                         if (videoIntersectionObserver) {
@@ -1081,7 +1166,12 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 window.__khVideoObserver = new MutationObserver(function() {
                     primeVideos();
                 });
-                window.__khVideoObserver.observe(document.body, { childList: true, subtree: true });
+                window.__khVideoObserver.observe(document.body, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['src', 'data-src', 'data-poster']
+                });
             }
         } catch (e) {}
     })();
