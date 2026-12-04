@@ -6,6 +6,7 @@ import com.example.notifications.KothaHubNotificationManager
 import com.example.notifications.KothaHubNotificationManager.NotificationCategory
 import com.example.ui.components.buildMobileChromeUserAgent
 import com.example.ui.components.resolveWebCacheMode
+import com.example.webview.KothaHubTimeZoneHelper
 import com.example.webview.KothaHubVideoThumbHelper
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
@@ -16,6 +17,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExampleUnitTest {
+
+    @Test
+    fun timeZoneResolver_selectsCountrySpecificZonesForBangladeshAndIndia() {
+        assertEquals(
+            "Asia/Dhaka",
+            KothaHubTimeZoneHelper.resolveEffectiveTimeZoneId(
+                systemTimeZoneId = "UTC",
+                networkCountryIso = "bd",
+                simCountryIso = null,
+                localeCountry = "US"
+            )
+        )
+        assertEquals(
+            "Asia/Kolkata",
+            KothaHubTimeZoneHelper.resolveEffectiveTimeZoneId(
+                systemTimeZoneId = "Asia/Dhaka",
+                networkCountryIso = "IN",
+                simCountryIso = "in",
+                localeCountry = "BD"
+            )
+        )
+        assertEquals(
+            "Asia/Dhaka",
+            KothaHubTimeZoneHelper.resolveEffectiveTimeZoneId(
+                systemTimeZoneId = "Etc/UTC",
+                networkCountryIso = "",
+                simCountryIso = "bd",
+                localeCountry = "US"
+            )
+        )
+        assertEquals(
+            "America/New_York",
+            KothaHubTimeZoneHelper.resolveEffectiveTimeZoneId(
+                systemTimeZoneId = "America/New_York",
+                networkCountryIso = "us",
+                simCountryIso = "us",
+                localeCountry = "US"
+            )
+        )
+    }
 
     @Test
     fun internalUrlMatcher_identifiesInternalAndExternalHosts() {

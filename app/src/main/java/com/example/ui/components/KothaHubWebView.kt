@@ -3,7 +3,10 @@ package com.example.ui.components
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -59,6 +62,7 @@ import com.example.notifications.KothaHubNotificationSyncJobService
 import com.example.permissions.ContactsHelper
 import com.example.ui.WebViewCommand
 import com.example.webview.KothaHubNotificationBridge
+import com.example.webview.KothaHubTimeZoneHelper
 import com.example.webview.KothaHubVideoThumbHelper
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
@@ -106,6 +110,23 @@ fun KothaHubWebView(
     var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
     var pendingMediaPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
     var pendingCameraActionAfterPermission by remember { mutableStateOf(false) }
+    var pendingGeolocationOrigin by remember { mutableStateOf<String?>(null) }
+    var pendingGeolocationCallback by remember { mutableStateOf<GeolocationPermissions.Callback?>(null) }
+    var activeTimeZoneInfo by remember {
+        mutableStateOf(KothaHubTimeZoneHelper.resolveDeviceTimeZone(context))
+    }
+
+    val geolocationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val origin = pendingGeolocationOrigin
+        val callback = pendingGeolocationCallback
+        pendingGeolocationOrigin = null
+        pendingGeolocationCallback = null
+        if (callback != null && origin != null) {
+            callback.invoke(origin, granted, granted)
+        }
+    }
 
     fun deliverFileUris(uris: Array<Uri>?) {
         pendingFileCallback?.onReceiveValue(uris)
@@ -295,8 +316,10 @@ fun KothaHubWebView(
                 setAcceptCookie(true)
                 setAcceptThirdPartyCookies(targetWebView, true)
             }
+            KothaHubTimeZoneHelper.syncTimeZoneCookies(activeTimeZoneInfo)
 
             val notificationBridge = KothaHubNotificationBridge(
+                context = context,
                 notificationManager = KothaHubNotificationManager(context),
                 contactsHelper = ContactsHelper(context),
                 stateStore = KothaHubNotificationStateStore(context)
@@ -381,6 +404,11 @@ fun KothaHubWebView(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    val freshTz = KothaHubTimeZoneHelper.resolveDeviceTimeZone(context)
+                    if (freshTz != activeTimeZoneInfo) {
+                        activeTimeZoneInfo = freshTz
+                    }
+                    KothaHubTimeZoneHelper.syncTimeZoneCookies(freshTz)
                     view?.settings?.cacheMode = resolveWebCacheMode(url, currentIsOnline())
                     currentOnPageStarted(url)
                 }
@@ -396,6 +424,10 @@ fun KothaHubWebView(
                             currentOnFirstMeaningfulPaint()
                         }
                     }
+                    view?.evaluateJavascript(
+                        KothaHubTimeZoneHelper.buildTimeZoneSyncScript(activeTimeZoneInfo),
+                        null
+                    )
                     view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
@@ -404,6 +436,10 @@ fun KothaHubWebView(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
                     CookieManager.getInstance().flush()
+                    view?.evaluateJavascript(
+                        KothaHubTimeZoneHelper.buildTimeZoneSyncScript(activeTimeZoneInfo),
+                        null
+                    )
                     view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
@@ -518,6 +554,12 @@ fun KothaHubWebView(
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     if (view?.url == KothaHubWebConfig.BLANK_PAGE) return
+                    if (newProgress >= 20) {
+                        view?.evaluateJavascript(
+                            KothaHubTimeZoneHelper.buildTimeZoneSyncScript(activeTimeZoneInfo),
+                            null
+                        )
+                    }
                     if (newProgress >= 30) {
                         view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
                         view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
@@ -790,7 +832,26 @@ fun KothaHubWebView(
                     origin: String?,
                     callback: GeolocationPermissions.Callback?
                 ) {
-                    callback?.invoke(origin, false, false)
+                    if (origin == null || !KothaHubWebConfig.isInternalUrl(origin)) {
+                        callback?.invoke(origin, false, false)
+                        return
+                    }
+                    val hasCoarse = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val hasFine = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasCoarse || hasFine) {
+                        callback?.invoke(origin, true, true)
+                    } else {
+                        pendingGeolocationCallback?.invoke(pendingGeolocationOrigin, false, false)
+                        pendingGeolocationOrigin = origin
+                        pendingGeolocationCallback = callback
+                        geolocationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
                 }
 
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -807,6 +868,9 @@ fun KothaHubWebView(
     }
 
     LaunchedEffect(webView) {
+        val freshTz = KothaHubTimeZoneHelper.resolveDeviceTimeZone(context)
+        activeTimeZoneInfo = freshTz
+        KothaHubTimeZoneHelper.syncTimeZoneCookies(freshTz)
         val url = initialUrl()
         webView.settings.cacheMode = resolveWebCacheMode(url, currentIsOnline())
         webView.loadUrl(url)
@@ -852,9 +916,44 @@ fun KothaHubWebView(
     }
 
     DisposableEffect(lifecycleOwner, webView) {
+        fun refreshTimezoneIfNeeded(reloadIfChanged: Boolean) {
+            val latest = KothaHubTimeZoneHelper.resolveDeviceTimeZone(context)
+            val changed = latest != activeTimeZoneInfo
+            activeTimeZoneInfo = latest
+            KothaHubTimeZoneHelper.syncTimeZoneCookies(latest)
+            webView.evaluateJavascript(
+                KothaHubTimeZoneHelper.buildTimeZoneSyncScript(latest),
+                null
+            )
+            if (changed && reloadIfChanged && currentIsOnline() &&
+                !webView.url.isNullOrBlank() && webView.url != KothaHubWebConfig.BLANK_PAGE
+            ) {
+                webView.reload()
+            }
+        }
+
+        val tzReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                refreshTimezoneIfNeeded(reloadIfChanged = true)
+            }
+        }
+        val tzFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+        }
+        ContextCompat.registerReceiver(
+            context,
+            tzReceiver,
+            tzFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> webView.onResume()
+                Lifecycle.Event.ON_RESUME -> {
+                    webView.onResume()
+                    refreshTimezoneIfNeeded(reloadIfChanged = false)
+                }
                 Lifecycle.Event.ON_PAUSE -> {
                     finishActiveWebActionMode()
                     webView.onPause()
@@ -866,12 +965,16 @@ fun KothaHubWebView(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            runCatching { context.unregisterReceiver(tzReceiver) }
             lifecycleOwner.lifecycle.removeObserver(observer)
             finishActiveWebActionMode()
             pendingFileCallback?.onReceiveValue(null)
             pendingFileCallback = null
             pendingMediaPermissionRequest?.deny()
             pendingMediaPermissionRequest = null
+            pendingGeolocationCallback?.invoke(pendingGeolocationOrigin, false, false)
+            pendingGeolocationOrigin = null
+            pendingGeolocationCallback = null
             webView.stopLoading()
             webView.destroy()
         }

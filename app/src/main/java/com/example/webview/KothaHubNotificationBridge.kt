@@ -1,5 +1,6 @@
 package com.example.webview
 
+import android.content.Context
 import android.webkit.JavascriptInterface
 import com.example.notifications.KothaHubNotificationManager
 import com.example.notifications.KothaHubNotificationStateStore
@@ -7,9 +8,10 @@ import com.example.permissions.ContactsHelper
 
 /**
  * Bridges Web Notifications, Service Worker notifications, fetch/XHR polling payloads,
- * live KothaHub DOM alerts, and permission-gated device contacts to Android native APIs.
+ * live KothaHub DOM alerts, device timezone, and permission-gated contacts to Android native APIs.
  */
 class KothaHubNotificationBridge(
+    private val context: Context,
     private val notificationManager: KothaHubNotificationManager,
     private val contactsHelper: ContactsHelper,
     private val stateStore: KothaHubNotificationStateStore
@@ -18,6 +20,21 @@ class KothaHubNotificationBridge(
     @JavascriptInterface
     fun isPermissionGranted(): Boolean {
         return notificationManager.hasNotificationPermission()
+    }
+
+    @JavascriptInterface
+    fun getTimeZoneId(): String {
+        return KothaHubTimeZoneHelper.resolveDeviceTimeZone(context).timeZoneId
+    }
+
+    @JavascriptInterface
+    fun getTimeZoneOffsetMinutes(): Int {
+        return KothaHubTimeZoneHelper.resolveDeviceTimeZone(context).offsetMinutes
+    }
+
+    @JavascriptInterface
+    fun getCountryCode(): String {
+        return KothaHubTimeZoneHelper.resolveDeviceTimeZone(context).countryCode
     }
 
     @JavascriptInterface
