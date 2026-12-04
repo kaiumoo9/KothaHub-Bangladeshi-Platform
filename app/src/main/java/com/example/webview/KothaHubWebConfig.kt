@@ -91,6 +91,31 @@ object KothaHubWebConfig {
         }
     }
 
+    fun isAuthOrFormUrl(url: String?): Boolean {
+        if (url.isNullOrBlank() || url == BLANK_PAGE) return false
+        val lower = url.trim().lowercase()
+        return lower.contains("/reg/") ||
+            lower.contains("register") ||
+            lower.contains("signup") ||
+            lower.contains("login") ||
+            lower.contains("signin") ||
+            lower.contains("verify") ||
+            lower.contains("otp") ||
+            lower.contains("confirm") ||
+            lower.contains("activate") ||
+            lower.contains("password") ||
+            lower.contains("reset") ||
+            lower.contains("auth") ||
+            lower.contains("message") ||
+            lower.contains("chat") ||
+            lower.contains("inbox")
+    }
+
+    fun isCacheMissError(description: CharSequence?): Boolean {
+        val desc = description?.toString()?.uppercase().orEmpty()
+        return desc.contains("ERR_CACHE_MISS")
+    }
+
     fun shouldTreatAsConnectionFailure(
         errorCode: Int,
         description: CharSequence?,
@@ -99,8 +124,11 @@ object KothaHubWebConfig {
         if (!isDeviceOnline) return true
         val desc = description?.toString()?.uppercase().orEmpty()
         // Chromium fires ERR_ABORTED (-1 / ERROR_UNKNOWN) when a fast click or SPA redirect cancels a previous request
-        if (desc.contains("ERR_ABORTED") || desc.contains("ERR_CACHE_MISS")) {
+        if (desc.contains("ERR_ABORTED")) {
             return false
+        }
+        if (desc.contains("ERR_CACHE_MISS")) {
+            return true
         }
         return when (errorCode) {
             WebViewClient.ERROR_HOST_LOOKUP,

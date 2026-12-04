@@ -340,12 +340,13 @@ class KothaHubNotificationBridge(
                         scanBadges();
 
                         var observer = new MutationObserver(function(mutations) {
+                            var isAuthPage = /\/reg\/|register|signup|login|signin|verify|otp|password|reset/i.test(window.location.href || '');
                             mutations.forEach(function(m) {
                                 m.addedNodes.forEach(function(node) {
                                     if (!node || node.nodeType !== 1) return;
                                     var role = (node.getAttribute && (node.getAttribute('role') || '')).toLowerCase();
                                     var cls = (node.className && typeof node.className === 'string') ? node.className.toLowerCase() : '';
-                                    if (role === 'alert' || role === 'status' || cls.indexOf('toast') >= 0 || cls.indexOf('notif-popup') >= 0 || cls.indexOf('snackbar') >= 0) {
+                                    if (!isAuthPage && (role === 'alert' || role === 'status' || cls.indexOf('toast') >= 0 || cls.indexOf('notif-popup') >= 0 || cls.indexOf('snackbar') >= 0)) {
                                         var txt = (node.innerText || node.textContent || '').trim();
                                         if (txt && txt.length >= 4 && txt.length <= 240) {
                                             forwardToNative('', { body: txt }, 'dom_alert');

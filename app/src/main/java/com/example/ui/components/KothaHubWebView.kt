@@ -225,8 +225,11 @@ fun KothaHubWebView(
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = true
             isHorizontalScrollBarEnabled = false
+            isFocusable = true
+            isFocusableInTouchMode = true
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
             }
 
             settings.apply {
@@ -265,6 +268,9 @@ fun KothaHubWebView(
             addJavascriptInterface(notificationBridge, "KothaHubAndroid")
 
             webViewClient = object : WebViewClient() {
+                private var lastCacheMissRecoveryUrl: String? = null
+                private var lastCacheMissRecoveryAtMs: Long = 0L
+
                 private fun maskAndHideError(view: WebView?, reason: ConnectionErrorType) {
                     if (hasRenderedContent) {
                         view?.visibility = View.VISIBLE
@@ -294,6 +300,20 @@ fun KothaHubWebView(
                     return null
                 }
 
+                override fun onFormResubmission(
+                    view: WebView?,
+                    dontResend: Message?,
+                    resend: Message?
+                ) {
+                    if (currentIsOnline()) {
+                        view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
+                        resend?.sendToTarget()
+                    } else {
+                        dontResend?.sendToTarget()
+                        maskAndHideError(view, ConnectionErrorType.NO_INTERNET)
+                    }
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -307,7 +327,7 @@ fun KothaHubWebView(
                                 currentOnOfflineWhileBrowsing()
                                 return true
                             }
-                            view?.settings?.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+                            view?.settings?.cacheMode = resolveWebCacheMode(targetUrl, isOnline = false)
                             return false
                         }
                         view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
@@ -325,16 +345,13 @@ fun KothaHubWebView(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
-                    view?.settings?.cacheMode = if (currentIsOnline()) {
-                        WebSettings.LOAD_DEFAULT
-                    } else {
-                        WebSettings.LOAD_CACHE_ELSE_NETWORK
-                    }
+                    view?.settings?.cacheMode = resolveWebCacheMode(url, currentIsOnline())
                     currentOnPageStarted(url)
                 }
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    CookieManager.getInstance().flush()
                     view?.evaluateJavascript(
                         "(function(){return !!(document.body && (document.body.children.length > 1 || (document.body.innerText && document.body.innerText.trim().length > 0)));})();"
                     ) { hasContent ->
@@ -344,12 +361,15 @@ fun KothaHubWebView(
                         }
                     }
                     view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
+                    view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    CookieManager.getInstance().flush()
                     view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
+                    view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
                     view?.evaluateJavascript(
                         "(function(){return !!(document.body && document.body.innerText && document.body.innerText.trim().length > 0);})();"
@@ -383,11 +403,41 @@ fun KothaHubWebView(
                     error: WebResourceError?
                 ) {
                     if (request?.isForMainFrame == true) {
+                        val desc = error?.description
                         val code = error?.errorCode ?: ERROR_UNKNOWN
                         val online = currentIsOnline()
+
+                        if (KothaHubWebConfig.isCacheMissError(desc)) {
+                            val failingUrl = KothaHubWebConfig.sanitizeToSafeLoadUrl(
+                                request.url?.toString() ?: view?.url
+                            )
+                            val now = System.currentTimeMillis()
+                            val canRecover = online && (
+                                failingUrl != lastCacheMissRecoveryUrl ||
+                                    now - lastCacheMissRecoveryAtMs > 2500L
+                                )
+                            view?.stopLoading()
+                            view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
+                            if (canRecover) {
+                                lastCacheMissRecoveryUrl = failingUrl
+                                lastCacheMissRecoveryAtMs = now
+                                view?.post { view.loadUrl(failingUrl) }
+                            } else {
+                                maskAndHideError(
+                                    view,
+                                    if (online) {
+                                        ConnectionErrorType.SERVER_BUSY
+                                    } else {
+                                        ConnectionErrorType.NO_INTERNET
+                                    }
+                                )
+                            }
+                            return
+                        }
+
                         if (KothaHubWebConfig.shouldTreatAsConnectionFailure(
                                 errorCode = code,
-                                description = error?.description,
+                                description = desc,
                                 isDeviceOnline = online
                             )
                         ) {
@@ -434,6 +484,7 @@ fun KothaHubWebView(
                     if (view?.url == KothaHubWebConfig.BLANK_PAGE) return
                     if (newProgress >= 30) {
                         view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
+                        view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     }
                     if (newProgress >= 40) {
                         hasRenderedContent = true
@@ -572,7 +623,11 @@ fun KothaHubWebView(
                     resultMsg: Message?
                 ): Boolean {
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                    val popupWebView = WebView(context)
+                    val popupWebView = WebView(context).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = mobileUserAgent
+                    }
                     popupWebView.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             popup: WebView?,
@@ -716,12 +771,9 @@ fun KothaHubWebView(
     }
 
     LaunchedEffect(webView) {
-        webView.settings.cacheMode = if (currentIsOnline()) {
-            WebSettings.LOAD_DEFAULT
-        } else {
-            WebSettings.LOAD_CACHE_ELSE_NETWORK
-        }
-        webView.loadUrl(initialUrl())
+        val url = initialUrl()
+        webView.settings.cacheMode = resolveWebCacheMode(url, currentIsOnline())
+        webView.loadUrl(url)
     }
 
     LaunchedEffect(webView, commands) {
@@ -729,28 +781,21 @@ fun KothaHubWebView(
             when (command) {
                 is WebViewCommand.LoadUrl -> {
                     val online = currentIsOnline()
-                    webView.settings.cacheMode = if (online) {
-                        WebSettings.LOAD_DEFAULT
-                    } else {
-                        WebSettings.LOAD_CACHE_ELSE_NETWORK
-                    }
+                    val safeUrl = KothaHubWebConfig.sanitizeToSafeLoadUrl(command.url)
+                    webView.settings.cacheMode = resolveWebCacheMode(safeUrl, online)
                     if (online || !hasRenderedContent) {
                         webView.visibility = View.VISIBLE
-                        webView.loadUrl(KothaHubWebConfig.sanitizeToSafeLoadUrl(command.url))
+                        webView.loadUrl(safeUrl)
                     } else {
                         currentOnOfflineWhileBrowsing()
                     }
                 }
                 WebViewCommand.Reload -> {
                     val online = currentIsOnline()
-                    webView.settings.cacheMode = if (online) {
-                        WebSettings.LOAD_DEFAULT
-                    } else {
-                        WebSettings.LOAD_CACHE_ELSE_NETWORK
-                    }
+                    val currentUrl = webView.url
+                    webView.settings.cacheMode = resolveWebCacheMode(currentUrl, online)
                     if (online || !hasRenderedContent) {
                         webView.visibility = View.VISIBLE
-                        val currentUrl = webView.url
                         if (currentUrl.isNullOrBlank() || currentUrl == KothaHubWebConfig.BLANK_PAGE) {
                             webView.loadUrl(KothaHubWebConfig.ENTRY_ENDPOINT)
                         } else {
@@ -762,6 +807,7 @@ fun KothaHubWebView(
                 }
                 WebViewCommand.GoBack -> {
                     if (webView.canGoBack()) {
+                        webView.settings.cacheMode = resolveWebCacheMode(webView.url, currentIsOnline())
                         webView.goBack()
                     }
                 }
@@ -1172,6 +1218,289 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                     attributes: true,
                     attributeFilter: ['src', 'data-src', 'data-poster']
                 });
+            }
+        } catch (e) {}
+    })();
+""".trimIndent()
+
+internal fun resolveWebCacheMode(url: String?, isOnline: Boolean): Int {
+    if (isOnline || KothaHubWebConfig.isAuthOrFormUrl(url)) {
+        return WebSettings.LOAD_DEFAULT
+    }
+    return WebSettings.LOAD_CACHE_ELSE_NETWORK
+}
+
+private val AUTH_OTP_POLISH_SCRIPT = """
+    (function() {
+        try {
+            if (typeof window.__khSetupOtpAssist === 'function') {
+                window.__khSetupOtpAssist();
+                return;
+            }
+
+            function setNativeValue(el, val) {
+                try {
+                    var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+                    var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+                    if (desc && typeof desc.set === 'function') {
+                        desc.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                } catch (e) {
+                    el.value = val;
+                }
+            }
+
+            function emitInputEvents(el) {
+                try {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: 'Enter' }));
+                } catch (e) {}
+            }
+
+            function isElementVisible(el) {
+                if (!el) return false;
+                try {
+                    var st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                        return false;
+                    }
+                    return el.offsetWidth > 0 || el.offsetHeight > 0;
+                } catch (e) {
+                    return true;
+                }
+            }
+
+            function isDedicatedOtpForm(form, otpInputs) {
+                if (!form) return true;
+                var allInputs = form.querySelectorAll('input');
+                for (var i = 0; i < allInputs.length; i++) {
+                    var inp = allInputs[i];
+                    if (otpInputs.indexOf(inp) !== -1) continue;
+                    var type = (inp.type || 'text').toLowerCase();
+                    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'checkbox' || type === 'radio') {
+                        continue;
+                    }
+                    if (!isElementVisible(inp)) continue;
+                    if (type === 'password' || type === 'email' || type === 'tel' || type === 'text') {
+                        var descriptor = ((inp.name || '') + ' ' + (inp.id || '') + ' ' + (inp.placeholder || '')).toLowerCase();
+                        if (/pass|email|mail|phone|mobile|user|name|first|last/.test(descriptor) || type === 'password' || type === 'email') {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+
+            function findSubmitButton(scope) {
+                if (!scope) return null;
+                var candidates = scope.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type="button"])');
+                for (var i = 0; i < candidates.length; i++) {
+                    if (isElementVisible(candidates[i])) return candidates[i];
+                }
+                var allBtns = scope.querySelectorAll('button, a[role="button"], [role="button"]');
+                for (var j = 0; j < allBtns.length; j++) {
+                    var txt = (allBtns[j].innerText || allBtns[j].value || '').toLowerCase();
+                    if (/verify|confirm|submit|continue|next|activate|ভেরিফাই|নিশ্চিত|যাচাই/.test(txt) && isElementVisible(allBtns[j])) {
+                        return allBtns[j];
+                    }
+                }
+                return null;
+            }
+
+            function triggerAutoVerify(scope, otpInputs, combinedCode) {
+                if (!combinedCode || combinedCode.length < 4) return;
+                if (!isDedicatedOtpForm(scope, otpInputs)) return;
+                var host = scope || (otpInputs[0] && otpInputs[0].parentElement);
+                if (!host) return;
+                if (host.dataset.__khLastSubmittedOtp === combinedCode) return;
+
+                if (host.__khOtpTimer) {
+                    clearTimeout(host.__khOtpTimer);
+                }
+                host.__khOtpTimer = setTimeout(function() {
+                    try {
+                        var currentCombined = otpInputs.map(function(i) { return (i.value || '').trim(); }).join('');
+                        if (currentCombined !== combinedCode) return;
+                        if (host.dataset.__khLastSubmittedOtp === combinedCode) return;
+                        host.dataset.__khLastSubmittedOtp = combinedCode;
+
+                        var btn = findSubmitButton(scope || document);
+                        if (btn) {
+                            btn.disabled = false;
+                            btn.click();
+                        } else if (scope && typeof scope.requestSubmit === 'function') {
+                            scope.requestSubmit();
+                        } else if (scope && typeof scope.submit === 'function') {
+                            scope.submit();
+                        }
+                    } catch (e) {}
+                }, 280);
+            }
+
+            function looksLikeOtpInput(inp) {
+                if (!inp || inp.disabled || inp.readOnly) return false;
+                var type = (inp.type || 'text').toLowerCase();
+                if (type !== 'text' && type !== 'number' && type !== 'tel' && type !== 'password') return false;
+                if (type === 'password') {
+                    var ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+                    if (ac !== 'one-time-code') return false;
+                }
+                var attrText = (
+                    (inp.getAttribute('autocomplete') || '') + ' ' +
+                    (inp.name || '') + ' ' +
+                    (inp.id || '') + ' ' +
+                    (inp.className || '') + ' ' +
+                    (inp.placeholder || '')
+                ).toLowerCase();
+                return /one-time-code|\botp\b|code|pin|verif|token|confirm_code|কোড/.test(attrText);
+            }
+
+            function bindSingleOtpBoxGroup(boxes) {
+                var scope = boxes[0].closest('form') || boxes[0].parentElement;
+                for (var i = 0; i < boxes.length; i++) {
+                    (function(idx, box) {
+                        if (box.dataset.__khOtpBound) return;
+                        box.dataset.__khOtpBound = '1';
+                        try {
+                            if (!box.getAttribute('inputmode')) box.setAttribute('inputmode', 'numeric');
+                            if (idx === 0 && !box.getAttribute('autocomplete')) {
+                                box.setAttribute('autocomplete', 'one-time-code');
+                            }
+                        } catch (e) {}
+
+                        function distributeAndSync(rawStr) {
+                            var cleaned = String(rawStr || '').replace(/[^a-zA-Z0-9]/g, '');
+                            if (!cleaned) return;
+                            var targetIdx = idx;
+                            for (var c = 0; c < cleaned.length && targetIdx < boxes.length; c++, targetIdx++) {
+                                setNativeValue(boxes[targetIdx], cleaned[c]);
+                                emitInputEvents(boxes[targetIdx]);
+                            }
+                            var nextFocus = Math.min(boxes.length - 1, idx + cleaned.length);
+                            try { boxes[nextFocus].focus(); } catch (e) {}
+
+                            var full = boxes.map(function(b) { return (b.value || '').trim(); }).join('');
+                            if (full.length === boxes.length) {
+                                triggerAutoVerify(scope, boxes, full);
+                            }
+                        }
+
+                        box.addEventListener('paste', function(ev) {
+                            var txt = ev.clipboardData && ev.clipboardData.getData('text');
+                            if (txt && txt.trim().length > 1) {
+                                ev.preventDefault();
+                                distributeAndSync(txt.trim());
+                            }
+                        });
+
+                        box.addEventListener('input', function() {
+                            var val = (box.value || '').replace(/\s+/g, '');
+                            if (val.length > 1) {
+                                distributeAndSync(val);
+                                return;
+                            }
+                            if (val.length === 1 && idx + 1 < boxes.length) {
+                                try { boxes[idx + 1].focus(); } catch (e) {}
+                            }
+                            var full = boxes.map(function(b) { return (b.value || '').trim(); }).join('');
+                            if (full.length === boxes.length) {
+                                triggerAutoVerify(scope, boxes, full);
+                            }
+                        });
+
+                        box.addEventListener('keydown', function(ev) {
+                            if (ev.key === 'Backspace' && !box.value && idx > 0) {
+                                try {
+                                    boxes[idx - 1].focus();
+                                    setNativeValue(boxes[idx - 1], '');
+                                    emitInputEvents(boxes[idx - 1]);
+                                } catch (e) {}
+                            }
+                        });
+                    })(i, boxes[i]);
+                }
+            }
+
+            function bindSingleInput(inp) {
+                if (inp.dataset.__khOtpBound) return;
+                inp.dataset.__khOtpBound = '1';
+                var scope = inp.closest('form') || inp.parentElement;
+                try {
+                    if (!inp.getAttribute('autocomplete')) inp.setAttribute('autocomplete', 'one-time-code');
+                    if (!inp.getAttribute('inputmode') && (inp.maxLength >= 4 && inp.maxLength <= 8)) {
+                        inp.setAttribute('inputmode', 'numeric');
+                    }
+                } catch (e) {}
+
+                var expectedLen = (inp.maxLength >= 4 && inp.maxLength <= 8) ? inp.maxLength : 0;
+
+                inp.addEventListener('paste', function() {
+                    setTimeout(function() {
+                        var v = (inp.value || '').trim();
+                        if (/^[a-zA-Z0-9]{4,8}$/.test(v)) {
+                            emitInputEvents(inp);
+                            triggerAutoVerify(scope, [inp], v);
+                        }
+                    }, 30);
+                });
+
+                inp.addEventListener('input', function() {
+                    var v = (inp.value || '').trim();
+                    if (expectedLen > 0 && v.length === expectedLen) {
+                        emitInputEvents(inp);
+                        triggerAutoVerify(scope, [inp], v);
+                    }
+                });
+            }
+
+            function setupOtpAssist() {
+                var forms = document.querySelectorAll('form');
+                var handled = [];
+                for (var f = 0; f < forms.length; f++) {
+                    var singleBoxes = [];
+                    var inputs = forms[f].querySelectorAll('input');
+                    for (var i = 0; i < inputs.length; i++) {
+                        if (inputs[i].maxLength === 1 && isElementVisible(inputs[i])) {
+                            singleBoxes.push(inputs[i]);
+                        }
+                    }
+                    if (singleBoxes.length >= 4 && singleBoxes.length <= 8) {
+                        bindSingleOtpBoxGroup(singleBoxes);
+                        singleBoxes.forEach(function(b) { handled.push(b); });
+                    }
+                }
+
+                var allVisibleBoxes = Array.prototype.slice.call(
+                    document.querySelectorAll('input[maxlength="1"]')
+                ).filter(function(b) {
+                    return isElementVisible(b) && handled.indexOf(b) === -1;
+                });
+                if (allVisibleBoxes.length >= 4 && allVisibleBoxes.length <= 8) {
+                    bindSingleOtpBoxGroup(allVisibleBoxes);
+                    allVisibleBoxes.forEach(function(b) { handled.push(b); });
+                }
+
+                var otpSingles = document.querySelectorAll('input');
+                for (var k = 0; k < otpSingles.length; k++) {
+                    var el = otpSingles[k];
+                    if (handled.indexOf(el) !== -1) continue;
+                    if (isElementVisible(el) && looksLikeOtpInput(el)) {
+                        bindSingleInput(el);
+                    }
+                }
+            }
+
+            window.__khSetupOtpAssist = setupOtpAssist;
+            setupOtpAssist();
+
+            if (!window.__khOtpObserver && document.body) {
+                window.__khOtpObserver = new MutationObserver(function() {
+                    setupOtpAssist();
+                });
+                window.__khOtpObserver.observe(document.body, { childList: true, subtree: true });
             }
         } catch (e) {}
     })();

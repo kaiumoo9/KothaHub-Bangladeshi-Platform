@@ -1,9 +1,11 @@
 package com.example
 
+import android.webkit.WebSettings
 import android.webkit.WebViewClient
 import com.example.notifications.KothaHubNotificationManager
 import com.example.notifications.KothaHubNotificationManager.NotificationCategory
 import com.example.ui.components.buildMobileChromeUserAgent
+import com.example.ui.components.resolveWebCacheMode
 import com.example.webview.KothaHubVideoThumbHelper
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
@@ -29,6 +31,27 @@ class ExampleUnitTest {
         assertFalse(KothaHubWebConfig.isInternalUrl("https://fakekothahub.com/"))
         assertFalse(KothaHubWebConfig.isInternalUrl("tel:+8801700000000"))
         assertFalse(KothaHubWebConfig.isInternalUrl(null))
+    }
+
+    @Test
+    fun authAndFormRoutes_alwaysUseNetworkDefaultCacheMode() {
+        assertTrue(KothaHubWebConfig.isAuthOrFormUrl("https://kothahub.com/reg/register.php"))
+        assertTrue(KothaHubWebConfig.isAuthOrFormUrl("https://kothahub.com/verify-otp"))
+        assertTrue(KothaHubWebConfig.isAuthOrFormUrl("https://kothahub.com/messages"))
+        assertFalse(KothaHubWebConfig.isAuthOrFormUrl("https://kothahub.com/"))
+
+        assertEquals(
+            WebSettings.LOAD_DEFAULT,
+            resolveWebCacheMode("https://kothahub.com/reg/register.php", isOnline = false)
+        )
+        assertEquals(
+            WebSettings.LOAD_CACHE_ELSE_NETWORK,
+            resolveWebCacheMode("https://kothahub.com/", isOnline = false)
+        )
+        assertEquals(
+            WebSettings.LOAD_DEFAULT,
+            resolveWebCacheMode("https://kothahub.com/", isOnline = true)
+        )
     }
 
     @Test
@@ -71,6 +94,14 @@ class ExampleUnitTest {
             KothaHubWebConfig.shouldTreatAsConnectionFailure(
                 errorCode = WebViewClient.ERROR_UNKNOWN,
                 description = "net::ERR_ABORTED",
+                isDeviceOnline = true
+            )
+        )
+        assertTrue(KothaHubWebConfig.isCacheMissError("net::ERR_CACHE_MISS"))
+        assertTrue(
+            KothaHubWebConfig.shouldTreatAsConnectionFailure(
+                errorCode = WebViewClient.ERROR_UNKNOWN,
+                description = "net::ERR_CACHE_MISS",
                 isDeviceOnline = true
             )
         )
