@@ -3,6 +3,7 @@ package com.example
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.ActionMode
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,6 +17,7 @@ import com.example.ui.theme.KothaHubTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: SocialShellViewModel by viewModels()
+    private var activeActionMode: ActionMode? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,6 +32,32 @@ class MainActivity : ComponentActivity() {
                 KothaHubAppScreen(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onActionModeStarted(mode: ActionMode?) {
+        super.onActionModeStarted(mode)
+        activeActionMode = mode
+    }
+
+    override fun onActionModeFinished(mode: ActionMode?) {
+        if (activeActionMode === mode) {
+            activeActionMode = null
+        }
+        super.onActionModeFinished(mode)
+    }
+
+    override fun onPause() {
+        val mode = activeActionMode
+        activeActionMode = null
+        runCatching { mode?.finish() }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        val mode = activeActionMode
+        activeActionMode = null
+        runCatching { mode?.finish() }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

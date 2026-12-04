@@ -11,6 +11,10 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Message
+import android.graphics.Rect
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -216,8 +220,40 @@ fun KothaHubWebView(
         KothaHubVideoThumbHelper(context, mobileUserAgent)
     }
 
+    var activeWebActionMode by remember { mutableStateOf<ActionMode?>(null) }
+
+    fun finishActiveWebActionMode() {
+        val mode = activeWebActionMode
+        activeWebActionMode = null
+        runCatching { mode?.finish() }
+    }
+
     val webView = remember {
-        WebView(context).apply {
+        object : WebView(context) {
+            override fun startActionMode(
+                callback: ActionMode.Callback?,
+                type: Int
+            ): ActionMode? {
+                if (callback == null) return null
+                val wrapped = wrapActionModeCallback(
+                    delegate = callback,
+                    onModeStarted = { mode -> activeWebActionMode = mode },
+                    onModeDestroyed = { mode ->
+                        if (activeWebActionMode === mode) {
+                            activeWebActionMode = null
+                        }
+                    }
+                )
+                return super.startActionMode(wrapped, type)?.also { started ->
+                    activeWebActionMode = started
+                }
+            }
+
+            @Suppress("DEPRECATION")
+            override fun startActionMode(callback: ActionMode.Callback?): ActionMode? {
+                return startActionMode(callback, ActionMode.TYPE_PRIMARY)
+            }
+        }.apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -820,6 +856,7 @@ fun KothaHubWebView(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> webView.onResume()
                 Lifecycle.Event.ON_PAUSE -> {
+                    finishActiveWebActionMode()
                     webView.onPause()
                     CookieManager.getInstance().flush()
                     KothaHubNotificationSyncJobService.scheduleImmediateCheck(context)
@@ -830,6 +867,7 @@ fun KothaHubWebView(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            finishActiveWebActionMode()
             pendingFileCallback?.onReceiveValue(null)
             pendingFileCallback = null
             pendingMediaPermissionRequest?.deny()
@@ -845,10 +883,55 @@ fun KothaHubWebView(
             if (view.settings.textZoom != textZoomPercent) {
                 view.settings.textZoom = textZoomPercent
             }
-            view.visibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
+            val nextVisibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
+            if (nextVisibility == View.INVISIBLE && view.visibility != View.INVISIBLE) {
+                finishActiveWebActionMode()
+            }
+            view.visibility = nextVisibility
         },
         modifier = modifier.testTag("kothahub_webview")
     )
+}
+
+private fun wrapActionModeCallback(
+    delegate: ActionMode.Callback,
+    onModeStarted: (ActionMode) -> Unit,
+    onModeDestroyed: (ActionMode) -> Unit
+): ActionMode.Callback {
+    return object : ActionMode.Callback2() {
+        private var destroyed = false
+
+        override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+            val created = delegate.onCreateActionMode(mode, menu)
+            if (created) {
+                onModeStarted(mode)
+            }
+            return created
+        }
+
+        override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+            return delegate.onPrepareActionMode(mode, menu)
+        }
+
+        override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+            return delegate.onActionItemClicked(mode, item)
+        }
+
+        override fun onDestroyActionMode(mode: ActionMode) {
+            if (destroyed) return
+            destroyed = true
+            onModeDestroyed(mode)
+            delegate.onDestroyActionMode(mode)
+        }
+
+        override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+            if (delegate is ActionMode.Callback2) {
+                delegate.onGetContentRect(mode, view, outRect)
+            } else {
+                super.onGetContentRect(mode, view, outRect)
+            }
+        }
+    }
 }
 
 internal fun buildMobileChromeUserAgent(defaultUa: String): String {
@@ -1380,7 +1463,9 @@ private val AUTH_OTP_POLISH_SCRIPT = """
                                 emitInputEvents(boxes[targetIdx]);
                             }
                             var nextFocus = Math.min(boxes.length - 1, idx + cleaned.length);
-                            try { boxes[nextFocus].focus(); } catch (e) {}
+                            setTimeout(function() {
+                                try { boxes[nextFocus].focus(); } catch (e) {}
+                            }, 16);
 
                             var full = boxes.map(function(b) { return (b.value || '').trim(); }).join('');
                             if (full.length === boxes.length) {
@@ -1403,7 +1488,9 @@ private val AUTH_OTP_POLISH_SCRIPT = """
                                 return;
                             }
                             if (val.length === 1 && idx + 1 < boxes.length) {
-                                try { boxes[idx + 1].focus(); } catch (e) {}
+                                setTimeout(function() {
+                                    try { boxes[idx + 1].focus(); } catch (e) {}
+                                }, 16);
                             }
                             var full = boxes.map(function(b) { return (b.value || '').trim(); }).join('');
                             if (full.length === boxes.length) {
