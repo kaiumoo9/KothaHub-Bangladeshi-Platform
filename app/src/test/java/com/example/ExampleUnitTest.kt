@@ -153,6 +153,28 @@ class ExampleUnitTest {
                 isDeviceOnline = false
             )
         )
+        assertTrue(
+            KothaHubWebConfig.shouldTreatAsConnectionFailure(
+                errorCode = WebViewClient.ERROR_UNKNOWN,
+                description = "net::ERR_INTERNET_DISCONNECTED",
+                isDeviceOnline = true
+            )
+        )
+        assertTrue(
+            KothaHubWebConfig.shouldTreatAsConnectionFailure(
+                errorCode = WebViewClient.ERROR_UNKNOWN,
+                description = "net::ERR_CONNECTION_RESET",
+                isDeviceOnline = true
+            )
+        )
+        assertEquals(
+            ConnectionErrorType.NO_INTERNET,
+            KothaHubWebConfig.mapErrorCode(
+                errorCode = WebViewClient.ERROR_UNKNOWN,
+                isDeviceOnline = true,
+                description = "net::ERR_INTERNET_DISCONNECTED"
+            )
+        )
     }
 
     @Test

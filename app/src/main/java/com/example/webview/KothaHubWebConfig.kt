@@ -121,36 +121,43 @@ object KothaHubWebConfig {
         description: CharSequence?,
         isDeviceOnline: Boolean
     ): Boolean {
-        if (!isDeviceOnline) return true
         val desc = description?.toString()?.uppercase().orEmpty()
-        // Chromium fires ERR_ABORTED (-1 / ERROR_UNKNOWN) when a fast click or SPA redirect cancels a previous request
-        if (desc.contains("ERR_ABORTED")) {
+        // Chromium fires ERR_ABORTED when a fast click or SPA redirect cancels an active request
+        if (isDeviceOnline && desc.contains("ERR_ABORTED")) {
             return false
         }
-        if (desc.contains("ERR_CACHE_MISS")) {
-            return true
-        }
-        return when (errorCode) {
-            WebViewClient.ERROR_HOST_LOOKUP,
-            WebViewClient.ERROR_CONNECT,
-            WebViewClient.ERROR_TIMEOUT,
-            WebViewClient.ERROR_IO,
-            WebViewClient.ERROR_FAILED_SSL_HANDSHAKE,
-            WebViewClient.ERROR_PROXY_AUTHENTICATION -> true
-            else -> false
-        }
+        // Any other main-frame error (including ERR_INTERNET_DISCONNECTED, ERR_CACHE_MISS,
+        // ERR_CONNECTION_RESET, ERR_NETWORK_CHANGED) must be masked so Chromium never shows a URL
+        return true
     }
 
-    fun mapErrorCode(errorCode: Int, isDeviceOnline: Boolean): ConnectionErrorType {
+    fun mapErrorCode(
+        errorCode: Int,
+        isDeviceOnline: Boolean,
+        description: CharSequence? = null
+    ): ConnectionErrorType {
         if (!isDeviceOnline) return ConnectionErrorType.NO_INTERNET
-        return when (errorCode) {
-            WebViewClient.ERROR_TIMEOUT,
-            WebViewClient.ERROR_CONNECT -> ConnectionErrorType.TIMEOUT
-            WebViewClient.ERROR_HOST_LOOKUP,
-            WebViewClient.ERROR_IO,
-            WebViewClient.ERROR_UNKNOWN -> ConnectionErrorType.NO_INTERNET
-            WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> ConnectionErrorType.SECURITY_ERROR
-            else -> ConnectionErrorType.SERVER_BUSY
+        val desc = description?.toString()?.uppercase().orEmpty()
+        return when {
+            desc.contains("INTERNET_DISCONNECTED") ||
+                desc.contains("NAME_NOT_RESOLVED") ||
+                desc.contains("ADDRESS_UNREACHABLE") ||
+                desc.contains("NETWORK_CHANGED") ||
+                desc.contains("CONNECTION_RESET") ||
+                desc.contains("CONNECTION_CLOSED") ||
+                desc.contains("CONNECTION_REFUSED") ||
+                desc.contains("DISCONNECTED") -> ConnectionErrorType.NO_INTERNET
+            desc.contains("TIMED_OUT") -> ConnectionErrorType.TIMEOUT
+            desc.contains("SSL") || desc.contains("CERT") -> ConnectionErrorType.SECURITY_ERROR
+            else -> when (errorCode) {
+                WebViewClient.ERROR_TIMEOUT,
+                WebViewClient.ERROR_CONNECT -> ConnectionErrorType.TIMEOUT
+                WebViewClient.ERROR_HOST_LOOKUP,
+                WebViewClient.ERROR_IO,
+                WebViewClient.ERROR_UNKNOWN -> ConnectionErrorType.NO_INTERNET
+                WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> ConnectionErrorType.SECURITY_ERROR
+                else -> ConnectionErrorType.SERVER_BUSY
+            }
         }
     }
 }

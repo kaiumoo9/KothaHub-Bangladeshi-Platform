@@ -50,7 +50,11 @@ class KothaHubNotificationBridge(
     @JavascriptInterface
     fun registerApiEndpoint(apiUrl: String?, pageUrl: String?) {
         if (!apiUrl.isNullOrBlank()) {
-            stateStore.saveDiscoveredApiEndpoint(apiUrl)
+            if (apiUrl.contains("friend", ignoreCase = true) || apiUrl.contains("request", ignoreCase = true)) {
+                stateStore.saveDiscoveredFriendApiEndpoint(apiUrl)
+            } else {
+                stateStore.saveDiscoveredApiEndpoint(apiUrl)
+            }
         }
         if (!pageUrl.isNullOrBlank()) {
             stateStore.saveNotificationsPageUrl(pageUrl)
@@ -61,6 +65,13 @@ class KothaHubNotificationBridge(
     fun updateUnreadBaseline(count: Int) {
         if (count >= 0) {
             stateStore.setLastUnreadCount(count)
+        }
+    }
+
+    @JavascriptInterface
+    fun updateFriendBaseline(count: Int) {
+        if (count >= 0) {
+            stateStore.setLastFriendRequestCount(count)
         }
     }
 
@@ -341,7 +352,14 @@ class KothaHubNotificationBridge(
                                         forwardToNative('New Message', { body: 'You have ' + count + ' unread message(s).' }, 'message');
                                     }
                                     lastMsgBadge = count;
-                                } else if (label.indexOf('notif') >= 0 || label.indexOf('friend') >= 0 || label.indexOf('alert') >= 0) {
+                                } else if (label.indexOf('friend') >= 0 || label.indexOf('request') >= 0) {
+                                    if (lastNotifBadge >= 0 && count > lastNotifBadge) {
+                                        forwardToNative('New Friend Request', { body: 'You have ' + count + ' friend request(s).' }, 'friend request');
+                                    }
+                                    if (window.KothaHubAndroid && window.KothaHubAndroid.updateFriendBaseline) {
+                                        window.KothaHubAndroid.updateFriendBaseline(count);
+                                    }
+                                } else if (label.indexOf('notif') >= 0 || label.indexOf('alert') >= 0) {
                                     if (lastNotifBadge >= 0 && count > lastNotifBadge) {
                                         forwardToNative('New Activity', { body: 'You have ' + count + ' new notification(s).' }, 'social');
                                     }

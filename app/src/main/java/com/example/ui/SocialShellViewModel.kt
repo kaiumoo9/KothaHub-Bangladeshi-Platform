@@ -198,20 +198,10 @@ class SocialShellViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun onConnectionError(reason: ConnectionErrorType) {
-        if (hasCompletedInitialLoad) {
-            // Keep the already-open homepage visible underneath with compact top banner
-            _uiState.update {
-                it.copy(
-                    isOnline = networkMonitor.isCurrentlyOnline(),
-                    connectionState = ConnectionUiState.Ready,
-                    showInitialShimmer = false,
-                    showOfflineBanner = true
-                )
-            }
-            return
-        }
+        hasCompletedInitialLoad = false
         _uiState.update {
             it.copy(
+                isOnline = networkMonitor.isCurrentlyOnline(),
                 connectionState = ConnectionUiState.Disconnected(reason),
                 showInitialShimmer = false,
                 showOfflineBanner = false,

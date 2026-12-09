@@ -1,12 +1,18 @@
 package com.example.notifications
 
 import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import com.example.R
@@ -64,7 +70,10 @@ class KothaHubNotificationSyncJobService : JobService() {
         val monitor = NetworkMonitor(applicationContext)
         val online = monitor.isCurrentlyOnline()
         monitor.dispose()
-        if (!online) return
+        if (!online) {
+            scheduleOnNextNetworkAvailable(applicationContext)
+            return
+        }
 
         val cookies = runCatching {
             CookieManager.getInstance().getCookie(KothaHubWebConfig.ENTRY_ENDPOINT)
@@ -72,13 +81,13 @@ class KothaHubNotificationSyncJobService : JobService() {
         if (cookies.isNullOrBlank()) return
 
         val stateStore = KothaHubNotificationStateStore(applicationContext)
-        val candidateUrls = buildList {
+        val notifTargets = buildList {
             stateStore.getDiscoveredApiEndpoint()?.let { add(it) }
             stateStore.getNotificationsPageUrl()?.let { add(it) }
             add(KothaHubWebConfig.ENTRY_ENDPOINT)
         }.distinct()
 
-        for (targetUrl in candidateUrls) {
+        for (targetUrl in notifTargets) {
             val body = fetchWithSessionCookies(targetUrl, cookies) ?: continue
             val trimmed = body.trim()
             if (trimmed.isEmpty()) continue
@@ -90,6 +99,22 @@ class KothaHubNotificationSyncJobService : JobService() {
             }
             if (handled) break
         }
+
+        val friendEndpoint = stateStore.getDiscoveredFriendApiEndpoint()
+        if (!friendEndpoint.isNullOrBlank() && !notifTargets.contains(friendEndpoint)) {
+            val friendBody = fetchWithSessionCookies(friendEndpoint, cookies)?.trim().orEmpty()
+            if (friendBody.startsWith("{") || friendBody.startsWith("[")) {
+                handleJsonResponse(
+                    jsonText = friendBody,
+                    sourceUrl = friendEndpoint,
+                    stateStore = stateStore,
+                    notificationManager = notificationManager,
+                    isFriendSource = true
+                )
+            } else if (friendBody.isNotEmpty()) {
+                handleHtmlResponse(friendBody, friendEndpoint, stateStore, notificationManager)
+            }
+        }
     }
 
     private fun fetchWithSessionCookies(targetUrl: String, cookies: String): String? {
@@ -99,7 +124,8 @@ class KothaHubNotificationSyncJobService : JobService() {
             val safeUrl = KothaHubWebConfig.sanitizeToSafeLoadUrl(targetUrl)
             val userAgent = runCatching {
                 WebSettings.getDefaultUserAgent(applicationContext)
-            }.getOrDefault("Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                    .replace(Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE), "")
+            }.getOrDefault("Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36")
 
             connection = (URL(safeUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -133,7 +159,8 @@ class KothaHubNotificationSyncJobService : JobService() {
         jsonText: String,
         sourceUrl: String,
         stateStore: KothaHubNotificationStateStore,
-        notificationManager: KothaHubNotificationManager
+        notificationManager: KothaHubNotificationManager,
+        isFriendSource: Boolean = false
     ): Boolean {
         val rootObj = runCatching {
             if (jsonText.startsWith("[")) {
@@ -145,7 +172,12 @@ class KothaHubNotificationSyncJobService : JobService() {
 
         val itemsArray = extractNotificationArray(rootObj)
         val explicitUnreadCount = extractUnreadCount(rootObj)
-        val isInitialBaseline = stateStore.getLastUnreadCount() < 0
+        val previousBaseline = if (isFriendSource) {
+            stateStore.getLastFriendRequestCount()
+        } else {
+            stateStore.getLastUnreadCount()
+        }
+        val isInitialBaseline = previousBaseline < 0
 
         if (itemsArray != null && itemsArray.length() > 0) {
             val newKeys = mutableListOf<String>()
@@ -168,7 +200,10 @@ class KothaHubNotificationSyncJobService : JobService() {
                     item.optString("text"),
                     item.optString("description"),
                     item.optString("content"),
-                    item.optString("title")
+                    item.optString("title"),
+                    item.optString("sender_name"),
+                    item.optString("user_name"),
+                    item.optString("name")
                 )
                 if (body.isBlank()) continue
 
@@ -183,7 +218,7 @@ class KothaHubNotificationSyncJobService : JobService() {
                     item.optString("type"),
                     item.optString("category"),
                     item.optString("event")
-                )
+                ).ifBlank { if (isFriendSource) "friend request" else "" }
                 val itemId = firstNonBlank(
                     item.optString("id"),
                     item.optString("notification_id"),
@@ -211,22 +246,38 @@ class KothaHubNotificationSyncJobService : JobService() {
 
             stateStore.markNotificationKeysSeen(newKeys)
             val resolvedCount = explicitUnreadCount ?: unreadInList
-            stateStore.setLastUnreadCount(resolvedCount)
+            if (isFriendSource) {
+                stateStore.setLastFriendRequestCount(resolvedCount)
+            } else {
+                stateStore.setLastUnreadCount(resolvedCount)
+            }
             return true
         }
 
         if (explicitUnreadCount != null) {
-            val previous = stateStore.getLastUnreadCount()
-            if (previous >= 0 && explicitUnreadCount > previous) {
-                val delta = (explicitUnreadCount - previous).coerceAtLeast(1)
-                notificationManager.showHeadsUpNotification(
-                    rawTitle = applicationContext.getString(R.string.notif_title_general),
-                    rawBody = applicationContext.getString(R.string.notif_new_activity_body, delta),
-                    categoryHint = "social",
-                    targetUrl = stateStore.getNotificationsPageUrl() ?: KothaHubWebConfig.ENTRY_ENDPOINT
-                )
+            if (previousBaseline >= 0 && explicitUnreadCount > previousBaseline) {
+                val delta = (explicitUnreadCount - previousBaseline).coerceAtLeast(1)
+                if (isFriendSource) {
+                    notificationManager.showHeadsUpNotification(
+                        rawTitle = applicationContext.getString(R.string.notif_title_friend_request),
+                        rawBody = applicationContext.getString(R.string.notif_new_friend_request_body, delta),
+                        categoryHint = "friend request",
+                        targetUrl = sourceUrl
+                    )
+                } else {
+                    notificationManager.showHeadsUpNotification(
+                        rawTitle = applicationContext.getString(R.string.notif_title_general),
+                        rawBody = applicationContext.getString(R.string.notif_new_activity_body, delta),
+                        categoryHint = "social",
+                        targetUrl = stateStore.getNotificationsPageUrl() ?: KothaHubWebConfig.ENTRY_ENDPOINT
+                    )
+                }
             }
-            stateStore.setLastUnreadCount(explicitUnreadCount)
+            if (isFriendSource) {
+                stateStore.setLastFriendRequestCount(explicitUnreadCount)
+            } else {
+                stateStore.setLastUnreadCount(explicitUnreadCount)
+            }
             return true
         }
 
@@ -239,19 +290,40 @@ class KothaHubNotificationSyncJobService : JobService() {
         stateStore: KothaHubNotificationStateStore,
         notificationManager: KothaHubNotificationManager
     ): Boolean {
-        val detectedCount = extractHtmlUnreadCount(html) ?: return false
-        val previous = stateStore.getLastUnreadCount()
-        if (previous >= 0 && detectedCount > previous) {
-            val delta = (detectedCount - previous).coerceAtLeast(1)
-            notificationManager.showHeadsUpNotification(
-                rawTitle = applicationContext.getString(R.string.notif_title_general),
-                rawBody = applicationContext.getString(R.string.notif_new_activity_body, delta),
-                categoryHint = "social",
-                targetUrl = stateStore.getNotificationsPageUrl() ?: sourceUrl
-            )
+        var handled = false
+        val detectedCount = extractHtmlUnreadCount(html)
+        if (detectedCount != null) {
+            val previous = stateStore.getLastUnreadCount()
+            if (previous >= 0 && detectedCount > previous) {
+                val delta = (detectedCount - previous).coerceAtLeast(1)
+                notificationManager.showHeadsUpNotification(
+                    rawTitle = applicationContext.getString(R.string.notif_title_general),
+                    rawBody = applicationContext.getString(R.string.notif_new_activity_body, delta),
+                    categoryHint = "social",
+                    targetUrl = stateStore.getNotificationsPageUrl() ?: sourceUrl
+                )
+            }
+            stateStore.setLastUnreadCount(detectedCount)
+            handled = true
         }
-        stateStore.setLastUnreadCount(detectedCount)
-        return true
+
+        val detectedFriendCount = extractHtmlFriendRequestCount(html)
+        if (detectedFriendCount != null) {
+            val prevFriend = stateStore.getLastFriendRequestCount()
+            if (prevFriend >= 0 && detectedFriendCount > prevFriend) {
+                val delta = (detectedFriendCount - prevFriend).coerceAtLeast(1)
+                notificationManager.showHeadsUpNotification(
+                    rawTitle = applicationContext.getString(R.string.notif_title_friend_request),
+                    rawBody = applicationContext.getString(R.string.notif_new_friend_request_body, delta),
+                    categoryHint = "friend request",
+                    targetUrl = stateStore.getDiscoveredFriendApiEndpoint() ?: sourceUrl
+                )
+            }
+            stateStore.setLastFriendRequestCount(detectedFriendCount)
+            handled = true
+        }
+
+        return handled
     }
 
     private fun extractNotificationArray(root: JSONObject): JSONArray? {
@@ -316,6 +388,11 @@ class KothaHubNotificationSyncJobService : JobService() {
         return null
     }
 
+    private fun extractHtmlFriendRequestCount(html: String): Int? {
+        val friendMatch = FRIEND_BADGE_COUNT_REGEX.find(html)
+        return friendMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+    }
+
     private fun firstNonBlank(vararg values: String?): String {
         return values.firstOrNull { !it.isNullOrBlank() && it != "null" }?.trim().orEmpty()
     }
@@ -323,6 +400,8 @@ class KothaHubNotificationSyncJobService : JobService() {
     companion object {
         private const val PERIODIC_JOB_ID = 4101
         private const val IMMEDIATE_JOB_ID = 4102
+        private const val RECONNECT_JOB_ID = 4103
+        private const val RECONNECT_PENDING_INTENT_CODE = 4104
         private const val PERIODIC_INTERVAL_MS = 15 * 60 * 1000L
         private const val MAX_RESPONSE_CHARS = 256 * 1024
         private const val MAX_ALERTS_PER_SYNC = 5
@@ -332,7 +411,11 @@ class KothaHubNotificationSyncJobService : JobService() {
             RegexOption.IGNORE_CASE
         )
         private val BADGE_COUNT_REGEX = Regex(
-            "(notif|friend|alert)[^>]{0,120}>\\s*(\\d{1,3})\\s*<",
+            "(notif|alert)[^>]{0,120}>\\s*(\\d{1,3})\\s*<",
+            RegexOption.IGNORE_CASE
+        )
+        private val FRIEND_BADGE_COUNT_REGEX = Regex(
+            "(friend|request)[^>]{0,120}>\\s*(\\d{1,3})\\s*<",
             RegexOption.IGNORE_CASE
         )
 
@@ -351,16 +434,56 @@ class KothaHubNotificationSyncJobService : JobService() {
             runCatching { scheduler.schedule(jobInfo) }
         }
 
-        fun scheduleImmediateCheck(context: Context) {
+        fun scheduleImmediateCheck(context: Context, minimumLatencyMs: Long = 5_000L) {
             val appContext = context.applicationContext
             val scheduler = appContext.getSystemService(JobScheduler::class.java) ?: return
             val component = ComponentName(appContext, KothaHubNotificationSyncJobService::class.java)
-            val jobInfo = JobInfo.Builder(IMMEDIATE_JOB_ID, component)
-                .setMinimumLatency(20_000L)
-                .setOverrideDeadline(90_000L)
+            val latency = minimumLatencyMs.coerceAtLeast(0L)
+            val builder = JobInfo.Builder(IMMEDIATE_JOB_ID, component)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setOverrideDeadline(latency + 30_000L)
+            if (latency > 0L) {
+                builder.setMinimumLatency(latency)
+            }
+            runCatching { scheduler.schedule(builder.build()) }
+        }
+
+        fun scheduleOnNextNetworkAvailable(context: Context) {
+            val appContext = context.applicationContext
+            val scheduler = appContext.getSystemService(JobScheduler::class.java) ?: return
+            val component = ComponentName(appContext, KothaHubNotificationSyncJobService::class.java)
+            // No overrideDeadline: waits strictly until internet connectivity returns, even while closed
+            val jobInfo = JobInfo.Builder(RECONNECT_JOB_ID, component)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
                 .build()
             runCatching { scheduler.schedule(jobInfo) }
+        }
+
+        fun registerNetworkReconnectTrigger(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                scheduleOnNextNetworkAvailable(context)
+                return
+            }
+            val appContext = context.applicationContext
+            val connectivityManager =
+                appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return
+            val intent = Intent(appContext, KothaHubSystemReceiver::class.java).apply {
+                action = KothaHubSystemReceiver.ACTION_NETWORK_CONNECTED
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                appContext,
+                RECONNECT_PENDING_INTENT_CODE,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            runCatching {
+                connectivityManager.registerNetworkCallback(request, pendingIntent)
+            }
         }
     }
 }

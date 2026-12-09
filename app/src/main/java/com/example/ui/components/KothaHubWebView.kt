@@ -284,6 +284,7 @@ fun KothaHubWebView(
             isHorizontalScrollBarEnabled = false
             isFocusable = true
             isFocusableInTouchMode = true
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
@@ -326,20 +327,53 @@ fun KothaHubWebView(
             )
             addJavascriptInterface(notificationBridge, "KothaHubAndroid")
 
+            var hasInjectedEarlyScripts = false
+
             webViewClient = object : WebViewClient() {
                 private var lastCacheMissRecoveryUrl: String? = null
                 private var lastCacheMissRecoveryAtMs: Long = 0L
 
-                private fun maskAndHideError(view: WebView?, reason: ConnectionErrorType) {
-                    if (hasRenderedContent) {
-                        view?.visibility = View.VISIBLE
-                        currentOnOfflineWhileBrowsing()
-                        return
+                private fun isChromiumErrorUrl(url: String?): Boolean {
+                    return url?.startsWith("chrome-error", ignoreCase = true) == true
+                }
+
+                private fun fallbackConnectionErrorType(): ConnectionErrorType {
+                    return if (currentIsOnline()) {
+                        ConnectionErrorType.SERVER_BUSY
+                    } else {
+                        ConnectionErrorType.NO_INTERNET
                     }
+                }
+
+                private fun forceHideAndMaskWebView(view: WebView?, reason: ConnectionErrorType) {
+                    hasRenderedContent = false
                     view?.stopLoading()
                     view?.visibility = View.INVISIBLE
                     view?.loadUrl(KothaHubWebConfig.BLANK_PAGE)
                     currentOnConnectionError(reason)
+                }
+
+                private fun maskAndHideError(view: WebView?, reason: ConnectionErrorType) {
+                    view?.stopLoading()
+                    if (!hasRenderedContent ||
+                        view == null ||
+                        isChromiumErrorUrl(view.url) ||
+                        view.url.isNullOrBlank() ||
+                        view.url == KothaHubWebConfig.BLANK_PAGE
+                    ) {
+                        forceHideAndMaskWebView(view, reason)
+                        return
+                    }
+                    view.evaluateJavascript(
+                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';return h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0;}catch(e){return true;}})();"
+                    ) { isErrorDom ->
+                        if (isErrorDom == "true") {
+                            forceHideAndMaskWebView(view, reason)
+                        } else {
+                            view.visibility = View.VISIBLE
+                            currentOnOfflineWhileBrowsing()
+                        }
+                    }
                 }
 
                 override fun shouldInterceptRequest(
@@ -404,6 +438,11 @@ fun KothaHubWebView(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    if (isChromiumErrorUrl(url)) {
+                        forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                        return
+                    }
+                    hasInjectedEarlyScripts = false
                     val freshTz = KothaHubTimeZoneHelper.resolveDeviceTimeZone(context)
                     if (freshTz != activeTimeZoneInfo) {
                         activeTimeZoneInfo = freshTz
@@ -415,13 +454,23 @@ fun KothaHubWebView(
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    if (isChromiumErrorUrl(url)) {
+                        forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                        return
+                    }
                     CookieManager.getInstance().flush()
                     view?.evaluateJavascript(
-                        "(function(){return !!(document.body && (document.body.children.length > 1 || (document.body.innerText && document.body.innerText.trim().length > 0)));})();"
-                    ) { hasContent ->
-                        if (hasContent == "true") {
-                            hasRenderedContent = true
-                            currentOnFirstMeaningfulPaint()
+                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';if(h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0){return 'ERROR';}return (document.body&&(document.body.children.length>1||t.trim().length>0))?'OK':'EMPTY';}catch(e){return 'EMPTY';}})();"
+                    ) { status ->
+                        when (status) {
+                            "\"ERROR\"" -> {
+                                forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                                return@evaluateJavascript
+                            }
+                            "\"OK\"" -> {
+                                hasRenderedContent = true
+                                currentOnFirstMeaningfulPaint()
+                            }
                         }
                     }
                     view?.evaluateJavascript(
@@ -435,6 +484,10 @@ fun KothaHubWebView(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     if (url == KothaHubWebConfig.BLANK_PAGE) return
+                    if (isChromiumErrorUrl(url)) {
+                        forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                        return
+                    }
                     CookieManager.getInstance().flush()
                     view?.evaluateJavascript(
                         KothaHubTimeZoneHelper.buildTimeZoneSyncScript(activeTimeZoneInfo),
@@ -444,17 +497,30 @@ fun KothaHubWebView(
                     view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
                     view?.evaluateJavascript(
-                        "(function(){return !!(document.body && document.body.innerText && document.body.innerText.trim().length > 0);})();"
-                    ) { hasContent ->
-                        if (hasContent == "true") {
-                            hasRenderedContent = true
+                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';if(h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0){return 'ERROR';}return (document.body&&t.trim().length>0)?'OK':'EMPTY';}catch(e){return 'EMPTY';}})();"
+                    ) { status ->
+                        when (status) {
+                            "\"ERROR\"" -> {
+                                forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                                return@evaluateJavascript
+                            }
+                            "\"OK\"" -> {
+                                hasRenderedContent = true
+                                currentOnPageFinished(
+                                    url,
+                                    view.canGoBack(),
+                                    view.canGoForward()
+                                )
+                            }
+                            else -> {
+                                currentOnPageFinished(
+                                    url,
+                                    view.canGoBack(),
+                                    view.canGoForward()
+                                )
+                            }
                         }
                     }
-                    currentOnPageFinished(
-                        url,
-                        view?.canGoBack() == true,
-                        view?.canGoForward() == true
-                    )
                 }
 
                 override fun doUpdateVisitedHistory(
@@ -513,9 +579,11 @@ fun KothaHubWebView(
                                 isDeviceOnline = online
                             )
                         ) {
+                            view?.stopLoading()
                             val reason = KothaHubWebConfig.mapErrorCode(
                                 errorCode = code,
-                                isDeviceOnline = online
+                                isDeviceOnline = online,
+                                description = desc
                             )
                             maskAndHideError(view, reason)
                         }
@@ -553,19 +621,21 @@ fun KothaHubWebView(
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    if (view?.url == KothaHubWebConfig.BLANK_PAGE) return
-                    if (newProgress >= 20) {
+                    val activeUrl = view?.url
+                    if (activeUrl == KothaHubWebConfig.BLANK_PAGE) return
+                    if (activeUrl?.startsWith("chrome-error", ignoreCase = true) == true) {
+                        view.stopLoading()
+                        view.visibility = View.INVISIBLE
+                        return
+                    }
+                    if (!hasInjectedEarlyScripts && newProgress >= 25) {
+                        hasInjectedEarlyScripts = true
                         view?.evaluateJavascript(
                             KothaHubTimeZoneHelper.buildTimeZoneSyncScript(activeTimeZoneInfo),
                             null
                         )
-                    }
-                    if (newProgress >= 30) {
                         view?.evaluateJavascript(VIDEO_POSTER_POLISH_SCRIPT, null)
                         view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
-                    }
-                    if (newProgress >= 40) {
-                        hasRenderedContent = true
                     }
                     currentOnProgressChanged(
                         newProgress,
@@ -958,7 +1028,11 @@ fun KothaHubWebView(
                     finishActiveWebActionMode()
                     webView.onPause()
                     CookieManager.getInstance().flush()
-                    KothaHubNotificationSyncJobService.scheduleImmediateCheck(context)
+                    KothaHubNotificationSyncJobService.registerNetworkReconnectTrigger(context)
+                    KothaHubNotificationSyncJobService.scheduleImmediateCheck(
+                        context = context,
+                        minimumLatencyMs = 5_000L
+                    )
                 }
                 else -> Unit
             }
@@ -1058,6 +1132,8 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 var style = document.createElement('style');
                 style.id = '__kh_video_style';
                 style.textContent =
+                    'a, button, [role="button"], input, select, textarea, [onclick] { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }' +
+                    'html { overscroll-behavior-y: contain; }' +
                     'video.kh-frame-ready, video[poster] { background-color: transparent !important; }' +
                     'video.kh-frame-ready { opacity: 1 !important; visibility: visible !important; }';
                 (document.head || document.documentElement).appendChild(style);

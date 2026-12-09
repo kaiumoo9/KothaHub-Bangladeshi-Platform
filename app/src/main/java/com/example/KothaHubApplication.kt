@@ -1,9 +1,12 @@
 package com.example
 
 import android.app.Application
+import android.webkit.CookieManager
+import android.webkit.WebSettings
 import com.example.network.NetworkMonitor
 import com.example.notifications.KothaHubNotificationManager
 import com.example.notifications.KothaHubNotificationSyncJobService
+import com.example.webview.KothaHubTimeZoneHelper
 import com.example.webview.KothaHubWebConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,12 +21,21 @@ class KothaHubApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // Ensure heads-up + ping-sound channels and background sync job exist from startup
+        // Ensure heads-up + ping-sound channels, periodic sync, and instant reconnect trigger exist from startup
         KothaHubNotificationManager(this)
         KothaHubNotificationSyncJobService.schedulePeriodicSync(this)
+        KothaHubNotificationSyncJobService.registerNetworkReconnectTrigger(this)
 
-        // Pre-warm DNS + TLS connection in background when device has validated internet
+        // Pre-warm CookieManager & sync device location timezone before MainActivity draws
+        runCatching {
+            CookieManager.getInstance().setAcceptCookie(true)
+            val tz = KothaHubTimeZoneHelper.resolveDeviceTimeZone(this)
+            KothaHubTimeZoneHelper.syncTimeZoneCookies(tz)
+        }
+
+        // Pre-warm Chromium default User-Agent & DNS/TLS connection in background
         appScope.launch {
+            runCatching { WebSettings.getDefaultUserAgent(this@KothaHubApplication) }
             val monitor = NetworkMonitor(this@KothaHubApplication)
             val online = monitor.isCurrentlyOnline()
             monitor.dispose()

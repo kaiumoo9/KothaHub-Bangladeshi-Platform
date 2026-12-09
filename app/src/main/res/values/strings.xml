@@ -63,6 +63,7 @@
     <string name="notif_title_marketing">KothaHub Update</string>
     <string name="notif_title_general">KothaHub Notification</string>
     <string name="notif_new_activity_body">You have %1$d new notification(s).</string>
+    <string name="notif_new_friend_request_body">You have %1$d new friend request(s).</string>
 
     <!-- Menu sheet & preferences -->
     <string name="menu_sheet_title">KothaHub Menu</string>

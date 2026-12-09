@@ -177,11 +177,11 @@ fun KothaHubAppScreen(
                     )
                 }
 
-                // Native Facebook-style shimmer overlay dismissed instantly on first visual frame
+                // Native branded logo + loading dots overlay dismissed on first visual frame
                 androidx.compose.animation.AnimatedVisibility(
                     visible = uiState.showInitialShimmer && !isDisconnected,
                     enter = fadeIn(tween(30)),
-                    exit = fadeOut(tween(40))
+                    exit = fadeOut(tween(110))
                 ) {
                     FeedShimmerOverlay()
                 }
