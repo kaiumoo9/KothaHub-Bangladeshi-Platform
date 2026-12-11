@@ -18,6 +18,9 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.webview.KothaHubWebConfig
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -138,6 +141,17 @@ class KothaHubNotificationManager(context: Context) {
         runCatching {
             NotificationManagerCompat.from(appContext).notify(requestCode, builder.build())
         }
+
+        val safeTarget = targetUrl?.takeIf { KothaHubWebConfig.isInternalUrl(it) }
+            ?.let { KothaHubWebConfig.sanitizeToSafeLoadUrl(it) }
+        _inAppAlerts.tryEmit(
+            InAppPushAlert(
+                id = requestCode,
+                title = finalTitle,
+                body = finalBody,
+                targetUrl = safeTarget
+            )
+        )
     }
 
     private fun ensureChannelsCreated() {
@@ -222,6 +236,16 @@ class KothaHubNotificationManager(context: Context) {
     }
 
     companion object {
+        data class InAppPushAlert(
+            val id: Int,
+            val title: String,
+            val body: String,
+            val targetUrl: String?
+        )
+
+        private val _inAppAlerts = MutableSharedFlow<InAppPushAlert>(extraBufferCapacity = 16)
+        val inAppAlerts: SharedFlow<InAppPushAlert> = _inAppAlerts.asSharedFlow()
+
         // v2 channels ensure existing installs pick up sound + lockscreen + IMPORTANCE_HIGH settings
         const val CHANNEL_SOCIAL = "kothahub_social_v2"
         const val CHANNEL_MESSAGES = "kothahub_messages_v2"
@@ -236,8 +260,10 @@ class KothaHubNotificationManager(context: Context) {
         fun sanitizeText(input: String?): String {
             if (input.isNullOrBlank()) return ""
             return input
-                .replace(Regex("https?://\\S+", RegexOption.IGNORE_CASE), "")
-                .replace(Regex("\\b(?:www\\.|m\\.)?kothahub\\.com\\S*", RegexOption.IGNORE_CASE), "KothaHub")
+                .replace(Regex("(?:https?|ftp|chrome-error)://\\S*", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("(?:www\\.|m\\.)?kothahub\\.com\\S*", RegexOption.IGNORE_CASE), "KothaHub")
+                .replace(Regex("net::ERR_[A-Z0-9_]+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\bERR_[A-Z0-9_]{3,}\\b", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("\\s{2,}"), " ")
                 .trim()
         }

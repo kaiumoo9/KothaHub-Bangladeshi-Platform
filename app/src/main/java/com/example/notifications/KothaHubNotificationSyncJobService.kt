@@ -48,10 +48,11 @@ class KothaHubNotificationSyncJobService : JobService() {
         }
 
         jobScope.launch {
+            var needsReschedule = false
             try {
-                performSync(notificationManager)
+                needsReschedule = performSync(notificationManager)
             } finally {
-                jobFinished(params, false)
+                jobFinished(params, needsReschedule)
             }
         }
         return true
@@ -66,19 +67,19 @@ class KothaHubNotificationSyncJobService : JobService() {
         jobScope.cancel()
     }
 
-    private fun performSync(notificationManager: KothaHubNotificationManager) {
+    private fun performSync(notificationManager: KothaHubNotificationManager): Boolean {
         val monitor = NetworkMonitor(applicationContext)
         val online = monitor.isCurrentlyOnline()
         monitor.dispose()
         if (!online) {
             scheduleOnNextNetworkAvailable(applicationContext)
-            return
+            return false
         }
 
         val cookies = runCatching {
             CookieManager.getInstance().getCookie(KothaHubWebConfig.ENTRY_ENDPOINT)
         }.getOrNull()
-        if (cookies.isNullOrBlank()) return
+        if (cookies.isNullOrBlank()) return false
 
         val stateStore = KothaHubNotificationStateStore(applicationContext)
         val notifTargets = buildList {
@@ -87,8 +88,10 @@ class KothaHubNotificationSyncJobService : JobService() {
             add(KothaHubWebConfig.ENTRY_ENDPOINT)
         }.distinct()
 
+        var anyNetworkResponse = false
         for (targetUrl in notifTargets) {
             val body = fetchWithSessionCookies(targetUrl, cookies) ?: continue
+            anyNetworkResponse = true
             val trimmed = body.trim()
             if (trimmed.isEmpty()) continue
 
@@ -103,18 +106,24 @@ class KothaHubNotificationSyncJobService : JobService() {
         val friendEndpoint = stateStore.getDiscoveredFriendApiEndpoint()
         if (!friendEndpoint.isNullOrBlank() && !notifTargets.contains(friendEndpoint)) {
             val friendBody = fetchWithSessionCookies(friendEndpoint, cookies)?.trim().orEmpty()
-            if (friendBody.startsWith("{") || friendBody.startsWith("[")) {
-                handleJsonResponse(
-                    jsonText = friendBody,
-                    sourceUrl = friendEndpoint,
-                    stateStore = stateStore,
-                    notificationManager = notificationManager,
-                    isFriendSource = true
-                )
-            } else if (friendBody.isNotEmpty()) {
-                handleHtmlResponse(friendBody, friendEndpoint, stateStore, notificationManager)
+            if (friendBody.isNotEmpty()) {
+                anyNetworkResponse = true
+                if (friendBody.startsWith("{") || friendBody.startsWith("[")) {
+                    handleJsonResponse(
+                        jsonText = friendBody,
+                        sourceUrl = friendEndpoint,
+                        stateStore = stateStore,
+                        notificationManager = notificationManager,
+                        isFriendSource = true
+                    )
+                } else {
+                    handleHtmlResponse(friendBody, friendEndpoint, stateStore, notificationManager)
+                }
             }
         }
+
+        // If device claimed online but socket/DNS wasn't ready yet during reconnect handoff, retry briefly
+        return !anyNetworkResponse
     }
 
     private fun fetchWithSessionCookies(targetUrl: String, cookies: String): String? {
@@ -377,20 +386,18 @@ class KothaHubNotificationSyncJobService : JobService() {
     }
 
     private fun extractHtmlUnreadCount(html: String): Int? {
-        val titleMatch = TITLE_COUNT_REGEX.find(html)
-        if (titleMatch != null) {
-            return titleMatch.groupValues[1].toIntOrNull()
-        }
-        val badgeMatch = BADGE_COUNT_REGEX.find(html)
-        if (badgeMatch != null) {
-            return badgeMatch.groupValues[2].toIntOrNull()
-        }
+        TITLE_COUNT_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        INLINE_UNREAD_JSON_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        ATTR_NOTIF_COUNT_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        BADGE_COUNT_REGEX.find(html)?.groupValues?.getOrNull(2)?.toIntOrNull()?.let { return it }
         return null
     }
 
     private fun extractHtmlFriendRequestCount(html: String): Int? {
-        val friendMatch = FRIEND_BADGE_COUNT_REGEX.find(html)
-        return friendMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+        INLINE_FRIEND_JSON_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        ATTR_FRIEND_COUNT_REGEX.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        FRIEND_BADGE_COUNT_REGEX.find(html)?.groupValues?.getOrNull(2)?.toIntOrNull()?.let { return it }
+        return null
     }
 
     private fun firstNonBlank(vararg values: String?): String {
@@ -410,12 +417,28 @@ class KothaHubNotificationSyncJobService : JobService() {
             "<title[^>]*>\\s*\\((\\d+)\\)",
             RegexOption.IGNORE_CASE
         )
+        private val INLINE_UNREAD_JSON_REGEX = Regex(
+            "\"(?:unread_count|unread_notifications|notif_count|notification_count|notifications_count)\"\\s*:\\s*(\\d{1,3})",
+            RegexOption.IGNORE_CASE
+        )
+        private val ATTR_NOTIF_COUNT_REGEX = Regex(
+            "(?:notif|alert)[^>]*(?:data-count|data-unread|data-badge)\\s*=\\s*[\"'](\\d{1,3})[\"']",
+            RegexOption.IGNORE_CASE
+        )
         private val BADGE_COUNT_REGEX = Regex(
-            "(notif|alert)[^>]{0,120}>\\s*(\\d{1,3})\\s*<",
+            "(notif|alert)[^>]{0,160}>\\s*(?:<[^>]+>\\s*)*(\\d{1,3})\\s*<",
+            RegexOption.IGNORE_CASE
+        )
+        private val INLINE_FRIEND_JSON_REGEX = Regex(
+            "\"(?:friend_requests_count|friend_request_count|pending_requests|requests_count)\"\\s*:\\s*(\\d{1,3})",
+            RegexOption.IGNORE_CASE
+        )
+        private val ATTR_FRIEND_COUNT_REGEX = Regex(
+            "(?:friend|request)[^>]*(?:data-count|data-unread|data-badge)\\s*=\\s*[\"'](\\d{1,3})[\"']",
             RegexOption.IGNORE_CASE
         )
         private val FRIEND_BADGE_COUNT_REGEX = Regex(
-            "(friend|request)[^>]{0,120}>\\s*(\\d{1,3})\\s*<",
+            "(friend|request)[^>]{0,160}>\\s*(?:<[^>]+>\\s*)*(\\d{1,3})\\s*<",
             RegexOption.IGNORE_CASE
         )
 

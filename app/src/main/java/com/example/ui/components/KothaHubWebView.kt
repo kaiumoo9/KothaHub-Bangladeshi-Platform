@@ -25,6 +25,7 @@ import android.webkit.GeolocationPermissions
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -42,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -105,7 +107,9 @@ fun KothaHubWebView(
     val currentOnShowFullscreen by rememberUpdatedState(onShowFullscreenView)
     val currentOnHideFullscreen by rememberUpdatedState(onHideFullscreenView)
 
-    var hasRenderedContent by remember { mutableStateOf(false) }
+    var webViewGeneration by remember { mutableStateOf(0) }
+    var hideWebViewUntilHealthyPaint by remember(webViewGeneration) { mutableStateOf(false) }
+    var hasRenderedContent by remember(webViewGeneration) { mutableStateOf(false) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var pendingCaptureUri by remember { mutableStateOf<Uri?>(null) }
     var pendingMediaPermissionRequest by remember { mutableStateOf<PermissionRequest?>(null) }
@@ -249,7 +253,7 @@ fun KothaHubWebView(
         runCatching { mode?.finish() }
     }
 
-    val webView = remember {
+    val webView = remember(webViewGeneration) {
         object : WebView(context) {
             override fun startActionMode(
                 callback: ActionMode.Callback?,
@@ -346,6 +350,7 @@ fun KothaHubWebView(
                 }
 
                 private fun forceHideAndMaskWebView(view: WebView?, reason: ConnectionErrorType) {
+                    hideWebViewUntilHealthyPaint = true
                     hasRenderedContent = false
                     view?.stopLoading()
                     view?.visibility = View.INVISIBLE
@@ -354,26 +359,7 @@ fun KothaHubWebView(
                 }
 
                 private fun maskAndHideError(view: WebView?, reason: ConnectionErrorType) {
-                    view?.stopLoading()
-                    if (!hasRenderedContent ||
-                        view == null ||
-                        isChromiumErrorUrl(view.url) ||
-                        view.url.isNullOrBlank() ||
-                        view.url == KothaHubWebConfig.BLANK_PAGE
-                    ) {
-                        forceHideAndMaskWebView(view, reason)
-                        return
-                    }
-                    view.evaluateJavascript(
-                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';return h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0;}catch(e){return true;}})();"
-                    ) { isErrorDom ->
-                        if (isErrorDom == "true") {
-                            forceHideAndMaskWebView(view, reason)
-                        } else {
-                            view.visibility = View.VISIBLE
-                            currentOnOfflineWhileBrowsing()
-                        }
-                    }
+                    forceHideAndMaskWebView(view, reason)
                 }
 
                 override fun shouldInterceptRequest(
@@ -460,7 +446,7 @@ fun KothaHubWebView(
                     }
                     CookieManager.getInstance().flush()
                     view?.evaluateJavascript(
-                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';if(h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0){return 'ERROR';}return (document.body&&(document.body.children.length>1||t.trim().length>0))?'OK':'EMPTY';}catch(e){return 'EMPTY';}})();"
+                        DOM_HEALTH_AND_IFRAME_GUARD_SCRIPT
                     ) { status ->
                         when (status) {
                             "\"ERROR\"" -> {
@@ -468,6 +454,8 @@ fun KothaHubWebView(
                                 return@evaluateJavascript
                             }
                             "\"OK\"" -> {
+                                hideWebViewUntilHealthyPaint = false
+                                view.visibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
                                 hasRenderedContent = true
                                 currentOnFirstMeaningfulPaint()
                             }
@@ -497,7 +485,7 @@ fun KothaHubWebView(
                     view?.evaluateJavascript(AUTH_OTP_POLISH_SCRIPT, null)
                     view?.evaluateJavascript(KothaHubNotificationBridge.NOTIFICATION_HOOK_SCRIPT, null)
                     view?.evaluateJavascript(
-                        "(function(){try{var h=(location&&location.href)||'';var t=(document.body&&document.body.innerText)||'';if(h.indexOf('chrome-error')===0||t.indexOf('Webpage not available')>=0||t.indexOf('net::ERR_')>=0||t.indexOf('ERR_CACHE_MISS')>=0){return 'ERROR';}return (document.body&&t.trim().length>0)?'OK':'EMPTY';}catch(e){return 'EMPTY';}})();"
+                        DOM_HEALTH_AND_IFRAME_GUARD_SCRIPT
                     ) { status ->
                         when (status) {
                             "\"ERROR\"" -> {
@@ -505,6 +493,8 @@ fun KothaHubWebView(
                                 return@evaluateJavascript
                             }
                             "\"OK\"" -> {
+                                hideWebViewUntilHealthyPaint = false
+                                view.visibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
                                 hasRenderedContent = true
                                 currentOnPageFinished(
                                     url,
@@ -513,11 +503,15 @@ fun KothaHubWebView(
                                 )
                             }
                             else -> {
-                                currentOnPageFinished(
-                                    url,
-                                    view.canGoBack(),
-                                    view.canGoForward()
-                                )
+                                if (!currentIsOnline() || hideWebViewUntilHealthyPaint) {
+                                    forceHideAndMaskWebView(view, fallbackConnectionErrorType())
+                                } else {
+                                    currentOnPageFinished(
+                                        url,
+                                        view.canGoBack(),
+                                        view.canGoForward()
+                                    )
+                                }
                             }
                         }
                     }
@@ -540,53 +534,68 @@ fun KothaHubWebView(
                     request: WebResourceRequest?,
                     error: WebResourceError?
                 ) {
-                    if (request?.isForMainFrame == true) {
-                        val desc = error?.description
-                        val code = error?.errorCode ?: ERROR_UNKNOWN
-                        val online = currentIsOnline()
-
-                        if (KothaHubWebConfig.isCacheMissError(desc)) {
-                            val failingUrl = KothaHubWebConfig.sanitizeToSafeLoadUrl(
-                                request.url?.toString() ?: view?.url
+                    if (request == null) return
+                    if (!request.isForMainFrame) {
+                        val accept = request.requestHeaders?.get("Accept").orEmpty()
+                        val failedSubUrl = request.url?.toString()
+                        if (accept.contains("text/html", ignoreCase = true) && !failedSubUrl.isNullOrBlank()) {
+                            val escaped = failedSubUrl
+                                .replace("\\", "\\\\")
+                                .replace("'", "\\'")
+                            view?.evaluateJavascript(
+                                "(function(){try{document.querySelectorAll('iframe').forEach(function(f){var s=f.getAttribute('src')||'';if(s && '$escaped'.indexOf(s)>=0){f.style.display='none';}});}catch(e){}})();",
+                                null
                             )
-                            val now = System.currentTimeMillis()
-                            val canRecover = online && (
-                                failingUrl != lastCacheMissRecoveryUrl ||
-                                    now - lastCacheMissRecoveryAtMs > 2500L
-                                )
-                            view?.stopLoading()
-                            view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
-                            if (canRecover) {
-                                lastCacheMissRecoveryUrl = failingUrl
-                                lastCacheMissRecoveryAtMs = now
-                                view?.post { view.loadUrl(failingUrl) }
-                            } else {
-                                maskAndHideError(
-                                    view,
-                                    if (online) {
-                                        ConnectionErrorType.SERVER_BUSY
-                                    } else {
-                                        ConnectionErrorType.NO_INTERNET
-                                    }
-                                )
-                            }
-                            return
                         }
+                        return
+                    }
 
-                        if (KothaHubWebConfig.shouldTreatAsConnectionFailure(
-                                errorCode = code,
-                                description = desc,
-                                isDeviceOnline = online
+                    val desc = error?.description
+                    val code = error?.errorCode ?: ERROR_UNKNOWN
+                    val online = currentIsOnline()
+
+                    if (KothaHubWebConfig.isCacheMissError(desc)) {
+                        val failingUrl = KothaHubWebConfig.sanitizeToSafeLoadUrl(
+                            request.url?.toString() ?: view?.url
+                        )
+                        val now = System.currentTimeMillis()
+                        val canRecover = online && (
+                            failingUrl != lastCacheMissRecoveryUrl ||
+                                now - lastCacheMissRecoveryAtMs > 2500L
                             )
-                        ) {
-                            view?.stopLoading()
-                            val reason = KothaHubWebConfig.mapErrorCode(
-                                errorCode = code,
-                                isDeviceOnline = online,
-                                description = desc
+                        view?.stopLoading()
+                        view?.settings?.cacheMode = WebSettings.LOAD_DEFAULT
+                        if (canRecover) {
+                            hideWebViewUntilHealthyPaint = true
+                            view?.visibility = View.INVISIBLE
+                            lastCacheMissRecoveryUrl = failingUrl
+                            lastCacheMissRecoveryAtMs = now
+                            view?.post { view.loadUrl(failingUrl) }
+                        } else {
+                            maskAndHideError(
+                                view,
+                                if (online) {
+                                    ConnectionErrorType.SERVER_BUSY
+                                } else {
+                                    ConnectionErrorType.NO_INTERNET
+                                }
                             )
-                            maskAndHideError(view, reason)
                         }
+                        return
+                    }
+
+                    if (KothaHubWebConfig.shouldTreatAsConnectionFailure(
+                            errorCode = code,
+                            description = desc,
+                            isDeviceOnline = online
+                        )
+                    ) {
+                        val reason = KothaHubWebConfig.mapErrorCode(
+                            errorCode = code,
+                            isDeviceOnline = online,
+                            description = desc
+                        )
+                        maskAndHideError(view, reason)
                     }
                 }
 
@@ -597,7 +606,7 @@ fun KothaHubWebView(
                 ) {
                     if (request?.isForMainFrame == true &&
                         errorResponse != null &&
-                        errorResponse.statusCode >= 502
+                        errorResponse.statusCode >= 500
                     ) {
                         maskAndHideError(view, ConnectionErrorType.SERVER_BUSY)
                     }
@@ -610,6 +619,22 @@ fun KothaHubWebView(
                 ) {
                     handler?.cancel()
                     maskAndHideError(view, ConnectionErrorType.SECURITY_ERROR)
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    forceHideAndMaskWebView(
+                        view = view,
+                        reason = if (currentIsOnline()) {
+                            ConnectionErrorType.SERVER_BUSY
+                        } else {
+                            ConnectionErrorType.NO_INTERNET
+                        }
+                    )
+                    webViewGeneration++
+                    return true
                 }
             }
 
@@ -1054,20 +1079,26 @@ fun KothaHubWebView(
         }
     }
 
-    AndroidView(
-        factory = { webView },
-        update = { view ->
-            if (view.settings.textZoom != textZoomPercent) {
-                view.settings.textZoom = textZoomPercent
-            }
-            val nextVisibility = if (isDisconnected) View.INVISIBLE else View.VISIBLE
-            if (nextVisibility == View.INVISIBLE && view.visibility != View.INVISIBLE) {
-                finishActiveWebActionMode()
-            }
-            view.visibility = nextVisibility
-        },
-        modifier = modifier.testTag("kothahub_webview")
-    )
+    key(webViewGeneration) {
+        AndroidView(
+            factory = { webView },
+            update = { view ->
+                if (view.settings.textZoom != textZoomPercent) {
+                    view.settings.textZoom = textZoomPercent
+                }
+                val nextVisibility = if (isDisconnected || hideWebViewUntilHealthyPaint) {
+                    View.INVISIBLE
+                } else {
+                    View.VISIBLE
+                }
+                if (nextVisibility == View.INVISIBLE && view.visibility != View.INVISIBLE) {
+                    finishActiveWebActionMode()
+                }
+                view.visibility = nextVisibility
+            },
+            modifier = modifier.testTag("kothahub_webview")
+        )
+    }
 }
 
 private fun wrapActionModeCallback(
@@ -1119,6 +1150,42 @@ internal fun buildMobileChromeUserAgent(defaultUa: String): String {
         .replace(Regex("\\s{2,}"), " ")
         .trim()
 }
+
+private val DOM_HEALTH_AND_IFRAME_GUARD_SCRIPT = """
+    (function(){
+        try {
+            var h = (location && location.href) || '';
+            var t = (document.body && document.body.innerText) || '';
+            if (h.indexOf('chrome-error') === 0 ||
+                document.getElementById('main-frame-error') ||
+                document.querySelector('.neterror, .error-code, #error-information-popup-container, #diagnose-button, #reload-button') ||
+                /net::err_|err_cache_miss|err_internet_disconnected|err_name_not_resolved|err_connection_|err_timed_out|err_network_changed|err_failed|webpage not available|ওয়েবপৃষ্ঠাটি/i.test(t)) {
+                return 'ERROR';
+            }
+            var iframes = document.querySelectorAll('iframe');
+            for (var i = 0; i < iframes.length; i++) {
+                try {
+                    var isrc = iframes[i].getAttribute('src') || '';
+                    if (isrc.indexOf('chrome-error') === 0) {
+                        iframes[i].style.display = 'none';
+                        continue;
+                    }
+                    var idoc = iframes[i].contentDocument;
+                    if (idoc && idoc.body) {
+                        var itxt = idoc.body.innerText || '';
+                        if (idoc.getElementById('main-frame-error') || /net::err_|err_|webpage not available|ওয়েবপৃষ্ঠাটি/i.test(itxt)) {
+                            iframes[i].style.display = 'none';
+                        }
+                    }
+                } catch (ie) {}
+            }
+            var hasUi = !!(document.body && (t.trim().length > 0 || document.body.querySelector('img,video,canvas,svg,input,form,iframe') !== null));
+            return hasUi ? 'OK' : 'EMPTY';
+        } catch (e) {
+            return 'EMPTY';
+        }
+    })();
+""".trimIndent()
 
 private val VIDEO_POSTER_POLISH_SCRIPT = """
     (function() {

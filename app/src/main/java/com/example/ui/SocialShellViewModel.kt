@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.network.NetworkMonitor
+import com.example.notifications.KothaHubNotificationSyncJobService
 import com.example.webview.KothaHubWebConfig
 import com.example.webview.KothaHubWebConfig.ConnectionErrorType
 import kotlinx.coroutines.Job
@@ -72,7 +73,14 @@ class SocialShellViewModel(application: Application) : AndroidViewModel(applicat
                     val wasDisconnected =
                         _uiState.value.connectionState is ConnectionUiState.Disconnected
                     val wasShowingBanner = _uiState.value.showOfflineBanner
+                    val wasOffline = !_uiState.value.isOnline
                     _uiState.update { it.copy(isOnline = true, showOfflineBanner = false) }
+                    if (wasDisconnected || wasShowingBanner || wasOffline) {
+                        KothaHubNotificationSyncJobService.scheduleImmediateCheck(
+                            context = getApplication(),
+                            minimumLatencyMs = 0L
+                        )
+                    }
                     if (wasDisconnected || (wasShowingBanner && !hasCompletedInitialLoad)) {
                         retryConnection()
                     }

@@ -62,6 +62,26 @@ class KothaHubNotificationBridge(
     }
 
     @JavascriptInterface
+    fun getStoredUnreadBaseline(): Int {
+        return stateStore.getLastUnreadCount()
+    }
+
+    @JavascriptInterface
+    fun getStoredFriendBaseline(): Int {
+        return stateStore.getLastFriendRequestCount()
+    }
+
+    @JavascriptInterface
+    fun ensureBaselineInitialized() {
+        if (stateStore.getLastUnreadCount() < 0) {
+            stateStore.setLastUnreadCount(0)
+        }
+        if (stateStore.getLastFriendRequestCount() < 0) {
+            stateStore.setLastFriendRequestCount(0)
+        }
+    }
+
+    @JavascriptInterface
     fun updateUnreadBaseline(count: Int) {
         if (count >= 0) {
             stateStore.setLastUnreadCount(count)
@@ -105,7 +125,17 @@ class KothaHubNotificationBridge(
 
                 var seenNotifKeys = Object.create(null);
                 var hasBaselinePayload = false;
-                var lastKnownTitleCount = -1;
+                var lastKnownTitleCount = (function() {
+                    try {
+                        if (window.KothaHubAndroid && window.KothaHubAndroid.getStoredUnreadBaseline) {
+                            return window.KothaHubAndroid.getStoredUnreadBaseline();
+                        }
+                    } catch (e) {}
+                    return -1;
+                })();
+                if (lastKnownTitleCount >= 0) {
+                    hasBaselinePayload = true;
+                }
 
                 function forwardToNative(title, options, categoryHint) {
                     try {
@@ -316,7 +346,20 @@ class KothaHubNotificationBridge(
                 // 5. Observe newly arriving in-page toast/badge/title alerts after initial hydration
                 setTimeout(function() {
                     try {
-                        var lastNotifBadge = -1;
+                        var isAuthPageNow = /\/reg\/|register|signup|login|signin|verify|otp|password|reset/i.test(window.location.href || '');
+                        if (!isAuthPageNow && window.KothaHubAndroid && window.KothaHubAndroid.ensureBaselineInitialized) {
+                            window.KothaHubAndroid.ensureBaselineInitialized();
+                        }
+
+                        var storedNotif = (window.KothaHubAndroid && window.KothaHubAndroid.getStoredUnreadBaseline)
+                            ? window.KothaHubAndroid.getStoredUnreadBaseline()
+                            : -1;
+                        var storedFriend = (window.KothaHubAndroid && window.KothaHubAndroid.getStoredFriendBaseline)
+                            ? window.KothaHubAndroid.getStoredFriendBaseline()
+                            : -1;
+
+                        var lastNotifBadge = storedNotif;
+                        var lastFriendBadge = storedFriend;
                         var lastMsgBadge = -1;
 
                         function checkTitleCount() {
@@ -353,9 +396,10 @@ class KothaHubNotificationBridge(
                                     }
                                     lastMsgBadge = count;
                                 } else if (label.indexOf('friend') >= 0 || label.indexOf('request') >= 0) {
-                                    if (lastNotifBadge >= 0 && count > lastNotifBadge) {
+                                    if (lastFriendBadge >= 0 && count > lastFriendBadge) {
                                         forwardToNative('New Friend Request', { body: 'You have ' + count + ' friend request(s).' }, 'friend request');
                                     }
+                                    lastFriendBadge = count;
                                     if (window.KothaHubAndroid && window.KothaHubAndroid.updateFriendBaseline) {
                                         window.KothaHubAndroid.updateFriendBaseline(count);
                                     }

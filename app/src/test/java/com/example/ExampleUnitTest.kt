@@ -236,9 +236,11 @@ class ExampleUnitTest {
     @Test
     fun notificationSanitizer_stripsRawUrlsFromContent() {
         val cleaned = KothaHubNotificationManager.sanitizeText(
-            "Visit https://kothahub.com/promo or www.kothahub.com and m.kothahub.com for details"
+            "Visit https://kothahub.com/promo or www.kothahub.com and m.kothahub.com and chrome-error://chromewebdata/ net::ERR_CACHE_MISS for details"
         )
         assertFalse(cleaned.contains("https://"))
         assertFalse(cleaned.contains("kothahub.com"))
+        assertFalse(cleaned.contains("chrome-error"))
+        assertFalse(cleaned.contains("ERR_CACHE_MISS"))
     }
 }
