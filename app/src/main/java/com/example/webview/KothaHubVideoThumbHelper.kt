@@ -1,5 +1,6 @@
 package com.example.webview
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -17,21 +18,41 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 
 /**
- * Extracts and caches crisp first-frame JPEG thumbnails for KothaHub Reels and feed videos
- * on-device (in-memory LRU + disk cache) so video cards render instantaneously without staying
- * black in Android WebView.
+ * Extracts and caches lightweight first-frame JPEG thumbnails for KothaHub Reels and feed videos
+ * on-device with low-RAM tuning so 2 GB RAM devices stay smooth and cool.
  */
 class KothaHubVideoThumbHelper(
     context: Context,
     private val userAgent: String
 ) {
 
+    private val isLowRamDevice: Boolean = runCatching {
+        val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        if (am == null) {
+            true
+        } else {
+            val memInfo = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(memInfo)
+            am.isLowRamDevice || memInfo.totalMem <= LOW_RAM_THRESHOLD_BYTES
+        }
+    }.getOrDefault(true)
+
+    private val targetMaxWidth = if (isLowRamDevice) 320 else 360
+    private val targetMaxHeight = if (isLowRamDevice) 480 else 540
+    private val jpegQuality = if (isLowRamDevice) 72 else 76
+    private val maxDiskThumbs = if (isLowRamDevice) 36 else 52
+    private val memoryCacheBytes = if (isLowRamDevice) 2 * 1024 * 1024 else 3 * 1024 * 1024
+
     private val thumbDir = File(context.applicationContext.cacheDir, "vthumbs").apply { mkdirs() }
-    private val memoryCache = object : LruCache<String, ByteArray>(6 * 1024 * 1024) {
+    private val memoryCache = object : LruCache<String, ByteArray>(memoryCacheBytes) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
-    private val extractionSemaphore = Semaphore(4)
+    private val extractionSemaphore = Semaphore(if (isLowRamDevice) 1 else 2)
     private val inFlightLocks = ConcurrentHashMap<String, Any>()
+
+    fun trimMemory() {
+        runCatching { memoryCache.evictAll() }
+    }
 
     fun interceptThumbnailRequest(videoUrl: String?): WebResourceResponse {
         val safeVideoUrl = sanitizeMediaUrl(videoUrl) ?: return notFoundResponse()
@@ -98,13 +119,13 @@ class KothaHubVideoThumbHelper(
                 retriever.getScaledFrameAtTime(
                     FRAME_TIME_US,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    TARGET_MAX_WIDTH,
-                    TARGET_MAX_HEIGHT
+                    targetMaxWidth,
+                    targetMaxHeight
                 ) ?: retriever.getScaledFrameAtTime(
                     0L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                    TARGET_MAX_WIDTH,
-                    TARGET_MAX_HEIGHT
+                    targetMaxWidth,
+                    targetMaxHeight
                 ) ?: retriever.frameAtTime
             } else {
                 retriever.getFrameAtTime(FRAME_TIME_US, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -114,7 +135,7 @@ class KothaHubVideoThumbHelper(
 
             val scaled = scaleDownIfNeeded(rawFrame)
             val baos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+            scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
             if (scaled !== rawFrame) {
                 scaled.recycle()
             }
@@ -142,10 +163,10 @@ class KothaHubVideoThumbHelper(
     private fun scaleDownIfNeeded(bitmap: Bitmap): Bitmap {
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= TARGET_MAX_WIDTH && h <= TARGET_MAX_HEIGHT) return bitmap
+        if (w <= targetMaxWidth && h <= targetMaxHeight) return bitmap
         val ratio = minOf(
-            TARGET_MAX_WIDTH.toFloat() / w.coerceAtLeast(1),
-            TARGET_MAX_HEIGHT.toFloat() / h.coerceAtLeast(1)
+            targetMaxWidth.toFloat() / w.coerceAtLeast(1),
+            targetMaxHeight.toFloat() / h.coerceAtLeast(1)
         )
         val outW = (w * ratio).toInt().coerceAtLeast(1)
         val outH = (h * ratio).toInt().coerceAtLeast(1)
@@ -154,9 +175,9 @@ class KothaHubVideoThumbHelper(
 
     private fun pruneDiskCacheIfNeeded() {
         val files = thumbDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") } ?: return
-        if (files.size <= MAX_DISK_THUMBS) return
+        if (files.size <= maxDiskThumbs) return
         files.sortedBy { it.lastModified() }
-            .take(files.size - MAX_DISK_THUMBS)
+            .take(files.size - maxDiskThumbs)
             .forEach { runCatching { it.delete() } }
     }
 
@@ -213,9 +234,6 @@ class KothaHubVideoThumbHelper(
     companion object {
         const val VIRTUAL_THUMB_PATH = "/__kh_vthumb"
         private const val FRAME_TIME_US = 150_000L
-        private const val TARGET_MAX_WIDTH = 420
-        private const val TARGET_MAX_HEIGHT = 720
-        private const val JPEG_QUALITY = 82
-        private const val MAX_DISK_THUMBS = 80
+        private const val LOW_RAM_THRESHOLD_BYTES = 2_600_000_000L
     }
 }

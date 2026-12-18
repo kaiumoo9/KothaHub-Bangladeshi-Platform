@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -16,7 +15,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -28,7 +26,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -49,19 +46,10 @@ fun FeedShimmerOverlay(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
+            animation = tween(durationMillis = 1050, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "dot_phase"
-    )
-    val logoBreath by transition.animateFloat(
-        initialValue = 0.97f,
-        targetValue = 1.02f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "logo_scale"
     )
 
     Box(
@@ -80,29 +68,24 @@ fun FeedShimmerOverlay(
                 contentDescription = stringResource(R.string.cd_brand_logo),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(96.dp)
-                    .scale(logoBreath)
+                    .size(88.dp)
                     .clip(CircleShape)
             )
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 repeat(3) { index ->
-                    val shifted = (phase - index * 0.22f + 1f) % 1f
+                    val shifted = (phase - index * 0.25f + 1f) % 1f
                     val wave = ((sin(shifted * 2f * PI.toFloat()) + 1f) * 0.5f)
-                    val dotScale = 0.72f + (0.43f * wave)
-                    val dotAlpha = 0.30f + (0.70f * wave)
-                    val liftDp = (-4f * wave).dp
+                    val dotAlpha = 0.28f + (0.72f * wave)
 
                     Box(
                         modifier = Modifier
-                            .offset(y = liftDp)
-                            .size(10.dp)
-                            .scale(dotScale)
+                            .size(8.dp)
                             .alpha(dotAlpha)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.primary)

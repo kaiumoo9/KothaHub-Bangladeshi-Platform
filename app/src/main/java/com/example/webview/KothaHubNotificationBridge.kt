@@ -418,22 +418,32 @@ class KothaHubNotificationBridge(
 
                         scanBadges();
 
+                        var scanScheduledTimer = null;
                         var observer = new MutationObserver(function(mutations) {
                             var isAuthPage = /\/reg\/|register|signup|login|signin|verify|otp|password|reset/i.test(window.location.href || '');
-                            mutations.forEach(function(m) {
-                                m.addedNodes.forEach(function(node) {
-                                    if (!node || node.nodeType !== 1) return;
-                                    var role = (node.getAttribute && (node.getAttribute('role') || '')).toLowerCase();
-                                    var cls = (node.className && typeof node.className === 'string') ? node.className.toLowerCase() : '';
-                                    if (!isAuthPage && (role === 'alert' || role === 'status' || cls.indexOf('toast') >= 0 || cls.indexOf('notif-popup') >= 0 || cls.indexOf('snackbar') >= 0)) {
-                                        var txt = (node.innerText || node.textContent || '').trim();
-                                        if (txt && txt.length >= 4 && txt.length <= 240) {
-                                            forwardToNative('', { body: txt }, 'dom_alert');
+                            if (!isAuthPage) {
+                                for (var mi = 0; mi < mutations.length; mi++) {
+                                    var added = mutations[mi].addedNodes;
+                                    for (var ai = 0; ai < added.length; ai++) {
+                                        var node = added[ai];
+                                        if (!node || node.nodeType !== 1) continue;
+                                        var role = (node.getAttribute && (node.getAttribute('role') || '')).toLowerCase();
+                                        var cls = (node.className && typeof node.className === 'string') ? node.className.toLowerCase() : '';
+                                        if (role === 'alert' || role === 'status' || cls.indexOf('toast') >= 0 || cls.indexOf('notif-popup') >= 0 || cls.indexOf('snackbar') >= 0) {
+                                            var txt = (node.innerText || node.textContent || '').trim();
+                                            if (txt && txt.length >= 4 && txt.length <= 240) {
+                                                forwardToNative('', { body: txt }, 'dom_alert');
+                                            }
                                         }
                                     }
-                                });
-                            });
-                            scanBadges();
+                                }
+                            }
+                            if (!scanScheduledTimer) {
+                                scanScheduledTimer = setTimeout(function() {
+                                    scanScheduledTimer = null;
+                                    scanBadges();
+                                }, 350);
+                            }
                         });
                         if (document.body) {
                             observer.observe(document.body, { childList: true, subtree: true });

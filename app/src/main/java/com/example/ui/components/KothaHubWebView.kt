@@ -4,10 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -244,6 +246,11 @@ fun KothaHubWebView(
     val videoThumbHelper = remember {
         KothaHubVideoThumbHelper(context, mobileUserAgent)
     }
+    val transparentPosterBitmap = remember {
+        Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also { bmp ->
+            Canvas(bmp).drawColor(android.graphics.Color.TRANSPARENT)
+        }
+    }
 
     var activeWebActionMode by remember { mutableStateOf<ActionMode?>(null) }
 
@@ -288,7 +295,6 @@ fun KothaHubWebView(
             isHorizontalScrollBarEnabled = false
             isFocusable = true
             isFocusableInTouchMode = true
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
@@ -640,9 +646,7 @@ fun KothaHubWebView(
 
             webChromeClient = object : WebChromeClient() {
                 override fun getDefaultVideoPoster(): Bitmap {
-                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).also { bmp ->
-                        Canvas(bmp).drawColor(android.graphics.Color.TRANSPARENT)
-                    }
+                    return transparentPosterBitmap
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1043,6 +1047,31 @@ fun KothaHubWebView(
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
+        val trimCallbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                @Suppress("DEPRECATION")
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                ) {
+                    videoThumbHelper.trimMemory()
+                }
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                ) {
+                    webView.post { runCatching { webView.clearCache(false) } }
+                }
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() {
+                videoThumbHelper.trimMemory()
+            }
+        }
+        runCatching { context.applicationContext.registerComponentCallbacks(trimCallbacks) }
+
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -1051,6 +1080,10 @@ fun KothaHubWebView(
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     finishActiveWebActionMode()
+                    webView.evaluateJavascript(
+                        "document.querySelectorAll('video,audio').forEach(function(m){try{if(!m.paused)m.pause();}catch(e){}});",
+                        null
+                    )
                     webView.onPause()
                     CookieManager.getInstance().flush()
                     KothaHubNotificationSyncJobService.registerNetworkReconnectTrigger(context)
@@ -1064,6 +1097,7 @@ fun KothaHubWebView(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            runCatching { context.applicationContext.unregisterComponentCallbacks(trimCallbacks) }
             runCatching { context.unregisterReceiver(tzReceiver) }
             lifecycleOwner.lifecycle.removeObserver(observer)
             finishActiveWebActionMode()
@@ -1074,6 +1108,7 @@ fun KothaHubWebView(
             pendingGeolocationCallback?.invoke(pendingGeolocationOrigin, false, false)
             pendingGeolocationOrigin = null
             pendingGeolocationCallback = null
+            videoThumbHelper.trimMemory()
             webView.stopLoading()
             webView.destroy()
         }
@@ -1200,14 +1235,25 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 style.id = '__kh_video_style';
                 style.textContent =
                     'a, button, [role="button"], input, select, textarea, [onclick] { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }' +
-                    'html { overscroll-behavior-y: contain; }' +
-                    'video.kh-frame-ready, video[poster] { background-color: transparent !important; }' +
-                    'video.kh-frame-ready { opacity: 1 !important; visibility: visible !important; }';
+                    'html { overscroll-behavior-y: contain; scroll-behavior: auto !important; }' +
+                    '* { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }' +
+                    'video.kh-frame-ready, video[poster] { background-color: transparent !important; }';
                 (document.head || document.documentElement).appendChild(style);
             }
 
-            var THUMB_PREFIX = '__kh_thumb_';
-            var MAX_CACHED_THUMBS = 24;
+            var lastUserGestureAt = 0;
+
+            function markGesture() {
+                lastUserGestureAt = Date.now();
+            }
+
+            if (!window.__khGestureTracked) {
+                window.__khGestureTracked = true;
+                document.addEventListener('pointerdown', markGesture, { passive: true, capture: true });
+                document.addEventListener('touchstart', markGesture, { passive: true, capture: true });
+                document.addEventListener('click', markGesture, { passive: true, capture: true });
+                document.addEventListener('keydown', markGesture, { passive: true, capture: true });
+            }
 
             function resolveAbsUrl(raw) {
                 if (!raw) return '';
@@ -1231,101 +1277,34 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                 return resolveAbsUrl(raw);
             }
 
-            function getVideoKey(v) {
-                var src = getVideoSrc(v);
-                return src ? (THUMB_PREFIX + src) : '';
-            }
-
-            function readCachedThumb(key) {
-                if (!key) return '';
-                try {
-                    return window.sessionStorage ? (window.sessionStorage.getItem(key) || '') : '';
-                } catch (e) {
-                    return '';
-                }
-            }
-
-            function writeCachedThumb(key, dataUrl) {
-                if (!key || !dataUrl || !window.sessionStorage) return;
-                try {
-                    var thumbKeys = [];
-                    for (var i = 0; i < window.sessionStorage.length; i++) {
-                        var k = window.sessionStorage.key(i);
-                        if (k && k.indexOf(THUMB_PREFIX) === 0) thumbKeys.push(k);
-                    }
-                    if (thumbKeys.length >= MAX_CACHED_THUMBS && thumbKeys.indexOf(key) === -1) {
-                        window.sessionStorage.removeItem(thumbKeys[0]);
-                    }
-                    window.sessionStorage.setItem(key, dataUrl);
-                } catch (e) {}
-            }
-
-            function captureVideoPoster(v) {
-                try {
-                    if (!v || v.dataset.__khUserInteracted || !v.videoWidth || !v.videoHeight) return false;
-                    var w = Math.min(280, v.videoWidth);
-                    var h = Math.max(1, Math.round(v.videoHeight * (w / v.videoWidth)));
-                    var canvas = document.createElement('canvas');
-                    canvas.width = w;
-                    canvas.height = h;
-                    var ctx = canvas.getContext('2d');
-                    if (!ctx) return false;
-                    ctx.drawImage(v, 0, 0, w, h);
-                    var dataUrl = canvas.toDataURL('image/jpeg', 0.78);
-                    if (dataUrl && dataUrl.indexOf('data:image/') === 0) {
-                        if (!v.getAttribute('poster') && v.paused && !v.dataset.__khUserInteracted) {
-                            v.setAttribute('poster', dataUrl);
-                        }
-                        writeCachedThumb(getVideoKey(v), dataUrl);
-                        return true;
-                    }
-                } catch (e) {}
-                return false;
-            }
-
             function attachVirtualPoster(v) {
-                if (!v || v.dataset.__khUserInteracted) return;
-                var currentPoster = v.getAttribute('poster');
-                if (currentPoster) return;
-
-                var cached = readCachedThumb(getVideoKey(v));
-                if (cached) {
-                    v.setAttribute('poster', cached);
-                    v.classList.add('kh-frame-ready');
+                if (!v || v.dataset.__khPosterAttached) return;
+                if (v.getAttribute('poster')) {
+                    v.dataset.__khPosterAttached = '1';
                     return;
                 }
-
                 var absSrc = getVideoSrc(v);
                 if (!absSrc || (absSrc.indexOf('https://') !== 0 && absSrc.indexOf('http://') !== 0)) {
                     return;
                 }
-                if (v.dataset.__khVirtualFailed === absSrc) return;
-
+                v.dataset.__khPosterAttached = '1';
                 var thumbUrl = window.location.origin + '/__kh_vthumb?src=' + encodeURIComponent(absSrc);
                 v.setAttribute('poster', thumbUrl);
-                v.dataset.__khVirtualPosterSrc = absSrc;
-
-                if (v.dataset.__khPosterProbed !== thumbUrl) {
-                    v.dataset.__khPosterProbed = thumbUrl;
-                    var probe = new Image();
-                    probe.onload = function() {
-                        v.classList.add('kh-frame-ready');
-                    };
-                    probe.onerror = function() {
-                        v.dataset.__khVirtualFailed = absSrc;
-                        try {
-                            if (v.getAttribute('poster') === thumbUrl) {
-                                v.removeAttribute('poster');
-                            }
-                        } catch (e) {}
-                        enqueueFrameDecode(v);
-                    };
-                    probe.src = thumbUrl;
-                }
+                v.classList.add('kh-frame-ready');
             }
 
-            function promoteLazySources(v) {
+            function prepareLazyVideo(v) {
                 try {
+                    if (!v) return;
+                    v.autoplay = false;
+                    v.removeAttribute('autoplay');
+                    v.playsInline = true;
+                    v.setAttribute('playsinline', '');
+                    v.setAttribute('webkit-playsinline', '');
+                    if (!v.dataset.__khUserInteracted) {
+                        v.preload = 'none';
+                        v.setAttribute('preload', 'none');
+                    }
                     if (v.hasAttribute('poster') && !v.getAttribute('poster')) {
                         v.removeAttribute('poster');
                     }
@@ -1343,159 +1322,106 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
                             sources[s].setAttribute('src', sources[s].dataset.src);
                         }
                     }
-                    attachVirtualPoster(v);
                 } catch (e) {}
             }
 
-            function promoteLazyThumbImages() {
-                try {
-                    var imgs = document.querySelectorAll(
-                        'img[loading="lazy"], img[data-src], img[data-original], img[data-lazy], [class*="reel" i] img, [class*="video" i] img, [class*="watch" i] img, [class*="story" i] img'
-                    );
-                    for (var i = 0; i < imgs.length; i++) {
-                        var img = imgs[i];
-                        if (img.loading === 'lazy') img.loading = 'eager';
-                        try { img.decoding = 'async'; } catch (e) {}
-                        if (i < 24) {
-                            try {
-                                img.fetchPriority = 'high';
-                                img.setAttribute('fetchpriority', 'high');
-                            } catch (e) {}
-                        }
+            function pauseAllOtherVideos(activeVideo) {
+                var allMedia = document.querySelectorAll('video, audio');
+                for (var i = 0; i < allMedia.length; i++) {
+                    var item = allMedia[i];
+                    if (item !== activeVideo && !item.paused) {
+                        try { item.pause(); } catch (e) {}
+                    }
+                }
+            }
+
+            if (!window.__khSingleVideoPlayGuard) {
+                window.__khSingleVideoPlayGuard = true;
+                document.addEventListener('play', function(ev) {
+                    var target = ev && ev.target;
+                    if (!target || (target.tagName !== 'VIDEO' && target.tagName !== 'AUDIO')) return;
+
+                    var recentlyTapped = (Date.now() - lastUserGestureAt) < 1800;
+                    if (target.tagName === 'VIDEO' && !recentlyTapped && !target.dataset.__khUserInteracted) {
+                        // Block scroll/background autoplay; user taps play when they want to watch
+                        try { target.pause(); } catch (e) {}
+                        return;
+                    }
+
+                    target.dataset.__khUserInteracted = '1';
+                    pauseAllOtherVideos(target);
+                }, true);
+            }
+
+            var imageLazyObserver = typeof IntersectionObserver === 'function'
+                ? new IntersectionObserver(function(entries, obs) {
+                    for (var i = 0; i < entries.length; i++) {
+                        if (!entries[i].isIntersecting) continue;
+                        var img = entries[i].target;
                         var lazySrc = img.dataset && (img.dataset.src || img.dataset.original || img.dataset.lazy || img.dataset.thumb || img.dataset.url);
                         if (lazySrc && !img.getAttribute('src')) {
                             img.setAttribute('src', lazySrc);
                         }
+                        obs.unobserve(img);
+                    }
+                }, { rootMargin: '220px 0px' })
+                : null;
+
+            function configureLazyImages() {
+                try {
+                    var imgs = document.querySelectorAll('img');
+                    for (var i = 0; i < imgs.length; i++) {
+                        var img = imgs[i];
+                        if (img.dataset.__khImgConfigured) continue;
+                        img.dataset.__khImgConfigured = '1';
+                        try { img.decoding = 'async'; } catch (e) {}
+                        if (i >= 3) {
+                            img.loading = 'lazy';
+                            img.setAttribute('loading', 'lazy');
+                        }
+                        var lazySrc = img.dataset && (img.dataset.src || img.dataset.original || img.dataset.lazy || img.dataset.thumb || img.dataset.url);
+                        if (lazySrc && !img.getAttribute('src')) {
+                            if (i < 3 || !imageLazyObserver) {
+                                img.setAttribute('src', lazySrc);
+                            } else {
+                                imageLazyObserver.observe(img);
+                            }
+                        }
                     }
                 } catch (e) {}
             }
 
-            var activePrimes = 0;
-            var MAX_CONCURRENT_PRIMES = 3;
-            var primeQueue = [];
-
-            function pumpPrimeQueue() {
-                while (activePrimes < MAX_CONCURRENT_PRIMES && primeQueue.length > 0) {
-                    var vid = primeQueue.shift();
-                    if (!vid || !document.contains(vid)) continue;
-                    decodeFirstFrame(vid);
-                }
-            }
-
-            function enqueueFrameDecode(v) {
-                if (!v || v.dataset.__khFrameQueued || v.dataset.__khUserInteracted) return;
-                if (v.getAttribute('poster') || v.autoplay || v.hasAttribute('autoplay') || !v.paused) return;
-                v.dataset.__khFrameQueued = '1';
-                primeQueue.push(v);
-                pumpPrimeQueue();
-            }
-
-            function decodeFirstFrame(v) {
-                if (!v || !v.paused || v.dataset.__khUserInteracted || v.getAttribute('poster')) {
-                    pumpPrimeQueue();
-                    return;
-                }
-                activePrimes++;
-                var prevMuted = v.muted;
-                var prevDefaultMuted = v.defaultMuted;
-                var settled = false;
-                var frameScheduled = false;
-
-                function finish() {
-                    if (settled) return;
-                    settled = true;
-                    v.removeEventListener('playing', onPlaying);
-                    v.removeEventListener('timeupdate', onPlaying);
-                    v.removeEventListener('loadeddata', onPlaying);
-                    if (!v.dataset.__khUserInteracted) {
-                        captureVideoPoster(v);
-                        try { v.pause(); } catch (e) {}
-                        try {
-                            if (v.currentTime > 0.25) v.currentTime = 0.001;
-                        } catch (e) {}
-                    }
-                    v.muted = prevMuted;
-                    v.defaultMuted = prevDefaultMuted;
-                    v.classList.add('kh-frame-ready');
-                    activePrimes = Math.max(0, activePrimes - 1);
-                    pumpPrimeQueue();
-                }
-
-                function onPlaying() {
-                    if (frameScheduled || settled) return;
-                    frameScheduled = true;
-                    if (typeof v.requestVideoFrameCallback === 'function') {
-                        v.requestVideoFrameCallback(function() { finish(); });
-                    } else {
-                        setTimeout(finish, 40);
-                    }
-                }
-
-                try {
-                    v.muted = true;
-                    v.defaultMuted = true;
-                    v.playsInline = true;
-                    v.preload = 'auto';
-                    v.addEventListener('playing', onPlaying);
-                    v.addEventListener('timeupdate', onPlaying);
-                    v.addEventListener('loadeddata', onPlaying);
-                    setTimeout(finish, 3500);
-                    var playPromise = v.play();
-                    if (playPromise && typeof playPromise.then === 'function') {
-                        playPromise.then(function() {
-                            try {
-                                if (v.duration && isFinite(v.duration) && v.duration > 0.5 && v.currentTime < 0.05) {
-                                    v.currentTime = 0.15;
-                                }
-                            } catch (e) {}
-                        }).catch(function() {
-                            finish();
-                        });
-                    }
-                } catch (e) {
-                    finish();
-                }
-            }
-
-            var videoIntersectionObserver = typeof IntersectionObserver === 'function'
+            var videoVisibilityObserver = typeof IntersectionObserver === 'function'
                 ? new IntersectionObserver(function(entries) {
                     for (var i = 0; i < entries.length; i++) {
-                        if (entries[i].isIntersecting) {
-                            var vid = entries[i].target;
-                            promoteLazySources(vid);
-                            if (!vid.getAttribute('poster')) {
-                                if (vid.preload !== 'auto') {
-                                    vid.preload = 'auto';
-                                    vid.setAttribute('preload', 'auto');
-                                }
-                                enqueueFrameDecode(vid);
-                            }
+                        var entry = entries[i];
+                        var vid = entry.target;
+                        if (entry.isIntersecting) {
+                            prepareLazyVideo(vid);
+                            attachVirtualPoster(vid);
+                        } else if (!vid.paused && !document.fullscreenElement) {
+                            try { vid.pause(); } catch (e) {}
                         }
                     }
-                }, { rootMargin: '800px' })
+                }, { rootMargin: '200px 0px', threshold: [0, 0.1] })
                 : null;
 
             function primeVideos() {
-                promoteLazyThumbImages();
+                configureLazyImages();
                 var vids = document.querySelectorAll('video');
                 for (var i = 0; i < vids.length; i++) {
                     var v = vids[i];
-                    promoteLazySources(v);
                     if (!v.dataset.__khPrimed) {
                         v.dataset.__khPrimed = '1';
-                        v.playsInline = true;
-                        v.setAttribute('playsinline', '');
-                        v.setAttribute('webkit-playsinline', '');
-                        if (!v.getAttribute('preload')) {
-                            v.setAttribute('preload', i < 6 ? 'metadata' : 'none');
+                        prepareLazyVideo(v);
+                        if (!v.paused) {
+                            try { v.pause(); } catch (e) {}
                         }
-                        v.addEventListener('loadeddata', function() { this.classList.add('kh-frame-ready'); });
-                        v.addEventListener('canplay', function() { this.classList.add('kh-frame-ready'); });
-                        if (i < 8 && !v.getAttribute('poster')) {
-                            enqueueFrameDecode(v);
+                        if (i < 2 || !videoVisibilityObserver) {
+                            attachVirtualPoster(v);
                         }
-                        if (videoIntersectionObserver) {
-                            videoIntersectionObserver.observe(v);
+                        if (videoVisibilityObserver) {
+                            videoVisibilityObserver.observe(v);
                         }
                     }
                 }
@@ -1506,46 +1432,38 @@ private val VIDEO_POSTER_POLISH_SCRIPT = """
 
             if (!window.__khTouchPreloadHooked) {
                 window.__khTouchPreloadHooked = true;
-                var prefetchedHrefs = Object.create(null);
                 document.addEventListener('touchstart', function(ev) {
                     try {
                         var target = ev.target;
                         if (!target || !target.closest) return;
-                        var card = target.closest('a, [onclick], [class*="reel" i], [class*="video" i], [data-href]');
+                        var card = target.closest('video, [class*="reel" i], [class*="video" i]');
                         if (!card) return;
-                        var childVids = card.querySelectorAll ? card.querySelectorAll('video') : [];
+                        var childVids = card.tagName === 'VIDEO'
+                            ? [card]
+                            : (card.querySelectorAll ? card.querySelectorAll('video') : []);
                         for (var i = 0; i < childVids.length; i++) {
                             var cv = childVids[i];
                             cv.dataset.__khUserInteracted = '1';
-                            promoteLazySources(cv);
-                            cv.preload = 'auto';
-                            cv.setAttribute('preload', 'auto');
-                            if (cv.readyState === 0) {
-                                try { cv.load(); } catch (e) {}
-                            }
-                        }
-                        var link = card.tagName === 'A' ? card : card.closest('a');
-                        var href = link && link.href;
-                        if (href && href.indexOf(window.location.origin) === 0 && !prefetchedHrefs[href] && document.head) {
-                            prefetchedHrefs[href] = true;
-                            var pf = document.createElement('link');
-                            pf.rel = 'prefetch';
-                            pf.href = href;
-                            document.head.appendChild(pf);
+                            attachVirtualPoster(cv);
+                            cv.preload = 'metadata';
+                            cv.setAttribute('preload', 'metadata');
                         }
                     } catch (e) {}
                 }, { passive: true, capture: true });
             }
 
             if (!window.__khVideoObserver && document.body) {
+                var primeThrottleTimer = null;
                 window.__khVideoObserver = new MutationObserver(function() {
-                    primeVideos();
+                    if (primeThrottleTimer) return;
+                    primeThrottleTimer = setTimeout(function() {
+                        primeThrottleTimer = null;
+                        primeVideos();
+                    }, 250);
                 });
                 window.__khVideoObserver.observe(document.body, {
                     childList: true,
-                    subtree: true,
-                    attributes: true,
-                    attributeFilter: ['src', 'data-src', 'data-poster']
+                    subtree: true
                 });
             }
         } catch (e) {}

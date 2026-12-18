@@ -9,13 +9,8 @@ import android.webkit.WebChromeClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -153,11 +148,7 @@ fun KothaHubAppScreen(
 
     val isDisconnected = uiState.connectionState is ConnectionUiState.Disconnected
     val isLoading = uiState.connectionState is ConnectionUiState.Loading
-    val animatedProgress by animateFloatAsState(
-        targetValue = (uiState.pageProgress / 100f).coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 180, easing = LinearEasing),
-        label = "page_progress"
-    )
+    val directProgress = (uiState.pageProgress / 100f).coerceIn(0f, 1f)
 
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
@@ -203,55 +194,42 @@ fun KothaHubAppScreen(
                 // Subtle top progress indicator only while actively loading a page
                 if (isLoading && !uiState.showInitialShimmer && uiState.pageProgress in 1..99) {
                     LinearProgressIndicator(
-                        progress = { animatedProgress },
+                        progress = { directProgress },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(2.5.dp)
+                            .height(2.dp)
                             .align(Alignment.TopCenter),
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = Color.Transparent
                     )
                 }
 
-                // Native branded logo + loading dots overlay dismissed on first visual frame
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = uiState.showInitialShimmer && !isDisconnected,
-                    enter = fadeIn(tween(30)),
-                    exit = fadeOut(tween(110))
-                ) {
+                // Simple Facebook-style branded splash overlay dismissed on first visual frame
+                if (uiState.showInitialShimmer && !isDisconnected) {
                     FeedShimmerOverlay()
                 }
 
                 // Compact floating "No Internet" alert pill shown above the open homepage
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = uiState.showOfflineBanner && !isDisconnected,
-                    enter = fadeIn(tween(120)),
-                    exit = fadeOut(tween(120)),
-                    modifier = Modifier.align(Alignment.TopCenter)
-                ) {
-                    OfflineStatusBanner(onRetry = { viewModel.retryConnection() })
+                if (uiState.showOfflineBanner && !isDisconnected) {
+                    Box(modifier = Modifier.align(Alignment.TopCenter)) {
+                        OfflineStatusBanner(onRetry = { viewModel.retryConnection() })
+                    }
                 }
 
                 // URL-free native offline and connection recovery screen
                 val disconnectedState = uiState.connectionState as? ConnectionUiState.Disconnected
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = disconnectedState != null,
-                    enter = fadeIn(tween(180)),
-                    exit = fadeOut(tween(180))
-                ) {
-                    if (disconnectedState != null) {
-                        OfflineConnectionScreen(
-                            errorType = disconnectedState.reason,
-                            onRetry = { viewModel.retryConnection() }
-                        )
-                    }
+                if (disconnectedState != null) {
+                    OfflineConnectionScreen(
+                        errorType = disconnectedState.reason,
+                        onRetry = { viewModel.retryConnection() }
+                    )
                 }
 
-                // Live top heads-up push card shown inside app immediately on reconnect/arrival
+                // Live top push card shown inside app immediately on reconnect/arrival
                 androidx.compose.animation.AnimatedVisibility(
                     visible = activePushAlert != null,
-                    enter = slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
-                    exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(160)),
+                    enter = fadeIn(androidx.compose.animation.core.tween(90)),
+                    exit = fadeOut(androidx.compose.animation.core.tween(90)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(horizontal = 12.dp, vertical = 8.dp)
